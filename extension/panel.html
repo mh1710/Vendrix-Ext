@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Vendrix · Google Meet</title>
+    <link rel="stylesheet" href="panel.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="wordmark">Vendrix<span>.</span></span>
+      <button id="detach" class="secondary" type="button">Destacar painel</button>
+      <button id="float" class="secondary" type="button" hidden>Manter no topo</button>
+    </header>
+    <p id="window-status" class="window-status note" role="status" hidden></p>
+    <main>
+      <section class="capture" aria-labelledby="capture-title">
+        <div class="capture-header">
+          <div>
+            <h1 id="capture-title">Copiloto</h1>
+            <p id="phase" role="status" class="phase" data-phase="idle">Aguardando reunião</p>
+          </div>
+          <time id="elapsed" class="elapsed">00:00</time>
+        </div>
+        <div class="channels" aria-label="Níveis de áudio">
+          <div class="channel"><label for="mic-level">Microfone</label><meter id="mic-level" min="0" max="1" value="0"></meter></div>
+          <div class="channel"><label for="meet-level">Áudio da aba</label><meter id="meet-level" min="0" max="1" value="0"></meter></div>
+        </div>
+        <p class="note video-info">A gravação inclui o vídeo exibido na aba do Meet.</p>
+        <div id="setup" class="setup">
+          <p id="meet-hint">Abra uma aba de reunião do Google Meet.</p>
+          <a id="authorize" href="microphone.html" target="_blank" rel="noopener">Autorizar microfone</a>
+          <label class="consent"><input id="consent" type="checkbox"> <span>Todos concordaram com a gravação e o processamento do áudio e do vídeo da reunião.</span></label>
+          <p class="note">O mudo do Meet não desliga o microfone da Vendrix.</p>
+        </div>
+        <button id="start" type="button" disabled>Iniciar gravação</button>
+        <button id="stop" type="button" class="stop" hidden>Encerrar gravação</button>
+        <p id="notice" class="notice" role="status" hidden></p>
+      </section>
+
+      <section id="outcome" aria-labelledby="outcome-title" hidden>
+        <h2 id="outcome-title">Resultado da sessão</h2>
+        <p id="result" class="note"></p>
+        <p id="summary" class="summary" hidden></p>
+      </section>
+
+      <section class="transcript" aria-labelledby="transcript-title">
+        <h2 id="transcript-title">Transcrição</h2>
+        <p id="transcript-hint" class="note">As falas aparecem aqui durante a reunião.</p>
+        <ol id="segments"></ol>
+      </section>
+    </main>
+    <script type="module" src="panel.js"></script>
+  </body>
+</html>
