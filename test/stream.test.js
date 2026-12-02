@@ -8,6 +8,7 @@ import { WebSocket } from 'ws';
 import { AUDIO_PACKET, PROTOCOL_VERSION, SAMPLES_PER_BLOCK, VIDEO_PACKET } from '../extension/protocol.js';
 import { readSegments } from '../server/deepgram.js';
 import { createVendrixServer } from '../server/index.js';
+import { createSpeechSignals } from '../server/signals.js';
 
 const extensionId = 'a'.repeat(32);
 
@@ -53,8 +54,8 @@ function waitFor(socket, type) {
   });
 }
 
-function start(socket, consentConfirmed = true, version = 1) {
-  socket.send(JSON.stringify({ type: 'session.start', version, consentConfirmed }));
+function start(socket, consentConfirmed = true, version = 1, fields = {}) {
+  socket.send(JSON.stringify({ type: 'session.start', version, consentConfirmed, ...fields }));
   return waitFor(socket, consentConfirmed ? 'session.ready' : 'session.error');
 }
 
@@ -135,6 +136,98 @@ test('streams both channels, receives diarized segments, and persists the final 
   const transcript = JSON.parse(await readFile(join(directory, 'transcript.json'), 'utf8'));
   assert.deepEqual(transcript.segments.map(({ text }) => text), ['Olá.', 'Tudo bem?', 'Sim.']);
   assert.equal(await readFile(join(directory, 'summary.md'), 'utf8'), 'Resumo de teste.\n');
+});
+
+async function memoryCall(url, message, type = 'memory.result') {
+  const { socket } = await connect(url.replace('/v1/stream', '/v1/memory'));
+  const reply = waitFor(socket, type);
+  socket.send(JSON.stringify(message));
+  return reply;
+}
+
+test('uses saved opportunity evidence in live coaching and only stores reviewed notes from the linked meeting', async (t) => {
+  const prompts = [];
+  const { recordingsDir, url } = await setup(t, {
+    createTranscriber({ track, onSegment }) {
+      let sent = false;
+      return {
+        write() {
+          if (sent) return;
+          sent = true;
+          onSegment({
+            track, final: true, startMs: 0, endMs: 90,
+            speakerId: track === 'mic' ? 'local' : 'remote-0',
+            text: track === 'mic' ? 'Qual é a prioridade hoje?' : 'O prazo de homologação nos preocupa.',
+          });
+        },
+        async finish() {},
+      };
+    },
+    model: {
+      name: 'groq', label: 'Groq', summaryInputChars: 6_000,
+      async generate({ input, json }) {
+        if (!json) return 'Resumo da reunião simulada.';
+        prompts.push(input);
+        const spoken = input.transcript.find(({ track }) => track === 'meet');
+        const playbook = input.sources.find(({ kind }) => kind === 'playbook');
+        return JSON.stringify({
+          suggestion: { text: 'Qual é a data limite para homologação?', evidenceIds: [spoken.id, playbook.id] },
+          sentiment: { label: 'concern', segmentId: spoken.id },
+        });
+      },
+    },
+  });
+  await memoryCall(url, { type: 'memory.savePlaybook', playbook: 'Pergunte pelo prazo de homologação se houver dúvida.' });
+  const createClient = { type: 'memory.saveOpportunity', name: 'Indústria Sul', context: 'Equipe avalia a homologação.' };
+  const { result: client } = await memoryCall(url, createClient);
+  assert.deepEqual((await memoryCall(url, createClient)).result, client);
+  const { result: other } = await memoryCall(url, { type: 'memory.saveOpportunity', name: 'Outro cliente', context: 'Segredo único de outra oportunidade.' });
+  const first = await connect(url);
+  const { sessionId, opportunity } = await start(first.socket, true, PROTOCOL_VERSION, { opportunityId: client.id });
+  assert.deepEqual(opportunity, client);
+  first.socket.send(media(AUDIO_PACKET, block(0)));
+  first.socket.send(JSON.stringify({ type: 'session.end', reason: 'manual' }));
+  const { result } = await waitFor(first.socket, 'session.finished');
+  assert.equal(result.summary, 'Resumo da reunião simulada.');
+  const transcript = JSON.parse(await readFile(join(recordingsDir, sessionId, 'transcript.json'), 'utf8'));
+  const spoken = transcript.segments.find(({ track }) => track === 'meet');
+  const note = { type: 'memory.saveNote', opportunityId: client.id, sessionId, segmentId: spoken.id, text: 'Validar o prazo de homologação.' };
+  const { result: savedNote } = await memoryCall(url, note);
+  assert.equal((await memoryCall(url, note)).result.id, savedNote.id);
+  assert.match((await memoryCall(url, { ...note, opportunityId: other.id }, 'memory.error')).message, /pertencer/);
+
+  const second = await connect(url);
+  const ready = await start(second.socket, true, PROTOCOL_VERSION, { opportunityId: client.id });
+  const analysisEvent = waitFor(second.socket, 'coaching.analysis');
+  for (let sequence = 0; sequence < 27; sequence++) {
+    const audio = block(sequence);
+    if (sequence >= 4) audio.fill(0, 4);
+    second.socket.send(media(AUDIO_PACKET, audio));
+  }
+  const { analysis } = await analysisEvent;
+  assert.equal(analysis.suggestion.evidence[0].kind, 'transcript');
+  assert.equal(analysis.suggestion.evidence[1].kind, 'playbook');
+  assert.equal(analysis.sentiment.label, 'concern');
+  const historicalSource = prompts[0].sources.find(({ kind }) => kind === 'history');
+  assert.equal(historicalSource.sessionId, sessionId);
+  assert.ok(!JSON.stringify(prompts[0]).includes('Segredo único'));
+
+  const finished = waitFor(second.socket, 'session.finished');
+  second.socket.send(JSON.stringify({ type: 'session.end', reason: 'manual' }));
+  await finished;
+  const insights = JSON.parse(await readFile(join(recordingsDir, ready.sessionId, 'insights.json'), 'utf8'));
+  assert.equal(insights.analyses.length, 1);
+  assert.equal(insights.signals.pauses, 1);
+  assert.equal(insights.signals.final.pauseMs, 2300);
+  assert.equal(insights.signals.audibleOverlapMs, 400);
+});
+
+test('estimates pace using the seller’s speech and expires old measurements', () => {
+  const signals = createSpeechSignals();
+  signals.segment({ track: 'mic', startMs: 3_000, endMs: 13_000, text: 'palavra '.repeat(20) });
+  signals.segment({ track: 'meet', startMs: 1_000, endMs: 5_000, text: 'palavra '.repeat(40) });
+  assert.equal(signals.snapshot(14_000).paceWpm, 120);
+  assert.equal(signals.snapshot(104_000).paceWpm, null);
 });
 
 test('preserves audio received before a disconnect and marks the recording interrupted', async (t) => {

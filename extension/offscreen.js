@@ -106,7 +106,13 @@ function handleServer(session, event) {
       session.ready(event);
       break;
     case 'session.progress':
-      update({ durationMs: event.durationMs });
+      update({ durationMs: event.durationMs, signals: event.signals });
+      break;
+    case 'coaching.analysis':
+      update({ analysis: event.analysis, coachingWarning: null });
+      break;
+    case 'coaching.warning':
+      update({ coachingWarning: event.message });
       break;
     case 'transcript.segment': {
       const { segment } = event;
@@ -138,7 +144,9 @@ function prepareSocket(session) {
   return new Promise((resolve, reject) => {
     session.ready = resolve;
     socket.addEventListener('open', () => {
-      socket.send(JSON.stringify({ type: 'session.start', version: PROTOCOL_VERSION, consentConfirmed: true }));
+      socket.send(JSON.stringify({
+        type: 'session.start', version: PROTOCOL_VERSION, consentConfirmed: true, opportunityId: session.opportunityId,
+      }));
     });
     socket.addEventListener('message', ({ data }) => handleServer(session, JSON.parse(data)));
     socket.addEventListener('close', () => {
@@ -215,9 +223,9 @@ function prepareVideo(session, meet) {
   return recorder;
 }
 
-async function start({ tabId, path, streamId }) {
+async function start({ tabId, path, streamId, opportunityId }) {
   if (current) throw new Error('Já existe uma captura ativa.');
-  const session = { tabId, path, streams: [], contexts: [], lastMeterUpdate: 0 };
+  const session = { tabId, path, opportunityId, streams: [], contexts: [], lastMeterUpdate: 0 };
   current = session;
   segments = [];
   partials.clear();
@@ -270,7 +278,10 @@ async function start({ tabId, path, streamId }) {
     stage = 'gravação de vídeo';
     session.videoRecorder.start(500);
     clearTimeout(session.startTimer);
-    update({ phase: 'recording', sessionId: ready.sessionId, transcription: ready.transcription });
+    update({
+      phase: 'recording', sessionId: ready.sessionId, transcription: ready.transcription,
+      opportunity: ready.opportunity, coachingProvider: ready.coachingProvider,
+    });
   } catch (error) {
     console.warn(`Falha na captura Vendrix (${stage}).`, error);
     const message = error.name === 'NotAllowedError'

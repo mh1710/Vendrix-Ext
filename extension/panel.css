@@ -15,7 +15,7 @@
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; }
-p, h1, h2 { margin: 0; }
+p, h1, h2, h3, dl, dd { margin: 0; }
 
 .topbar {
   display: flex;
@@ -82,3 +82,25 @@ button.secondary { width: auto; padding: 5px 9px; background: var(--surface); bo
 #result { overflow-wrap: anywhere; }
 .summary { margin-top: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .permission { padding-top: 36px; }
+
+.panel-section { padding: 11px 13px; border: 1px solid var(--outline); border-radius: 8px; }
+summary { cursor: pointer; color: var(--text); font-weight: 650; }
+.panel-fields { display: grid; gap: 6px; margin-top: 9px; }
+.panel-fields label, h3 { font-size: 12px; font-weight: 650; }
+.panel-fields .secondary { justify-self: start; }
+.panel-fields input, .panel-fields select, .panel-fields textarea {
+  width: 100%; min-width: 0; padding: 7px 8px;
+  border: 1px solid var(--outline); border-radius: 5px;
+  background: var(--surface); color: var(--text); font: inherit;
+}
+.panel-fields textarea { resize: vertical; }
+.memory-notes { margin: 5px 0 0; padding-left: 16px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.memory-notes li + li { margin-top: 5px; }
+.playbook, .review-note, .sentiment { margin-top: 10px; }
+.suggestion { margin-top: 10px; padding: 10px; border-left: 2px solid var(--accent); background: var(--surface); }
+.suggestion > p { overflow-wrap: anywhere; }
+.suggestion details { margin: 7px 0; font-size: 12px; }
+.sentiment p { overflow-wrap: anywhere; }
+.signals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+.signals dt { color: var(--muted); font-size: 11px; }
+.signals dd { font-variant-numeric: tabular-nums; color: var(--accent); }

@@ -38,10 +38,70 @@
         <p id="notice" class="notice" role="status" hidden></p>
       </section>
 
+      <details id="memory" class="panel-section">
+        <summary id="memory-title">Memória comercial</summary>
+        <div class="panel-fields">
+          <label for="opportunity">Oportunidade da reunião</label>
+          <select id="opportunity" disabled><option value="">Sem oportunidade</option></select>
+          <form id="opportunity-editor" class="panel-fields" hidden>
+            <label for="opportunity-name">Nome da oportunidade</label>
+            <input id="opportunity-name" type="text" maxlength="100" required>
+            <label for="opportunity-context">Contexto, objeções e compromissos</label>
+            <textarea id="opportunity-context" rows="4" maxlength="6000"></textarea>
+            <button type="submit" class="secondary">Salvar oportunidade</button>
+          </form>
+          <div id="opportunity-history" hidden>
+            <h3>Notas de reuniões anteriores</h3>
+            <ul id="memory-notes" class="memory-notes"></ul>
+          </div>
+          <details class="playbook">
+            <summary>Playbook de vendas</summary>
+            <form id="playbook-editor" class="panel-fields">
+              <label for="playbook" class="note">Produtos, perguntas de diagnóstico e orientações para objeções.</label>
+              <textarea id="playbook" rows="5" maxlength="12000"></textarea>
+              <button type="submit" class="secondary">Salvar playbook</button>
+            </form>
+          </details>
+          <p id="memory-notice" class="note" role="status"></p>
+        </div>
+      </details>
+
+      <section id="coaching" aria-labelledby="coaching-title" hidden>
+        <h2 id="coaching-title">Orientação ao vivo</h2>
+        <p id="coaching-opportunity" class="note" hidden></p>
+        <p id="coaching-status" class="note"></p>
+        <div id="suggestion" class="suggestion" hidden>
+          <p id="suggestion-text" role="status"></p>
+          <details><summary>Referências</summary><ul id="suggestion-evidence" class="memory-notes"></ul></details>
+          <button id="dismiss-suggestion" class="secondary" type="button">Dispensar</button>
+        </div>
+        <div id="sentiment" class="sentiment" hidden>
+          <h3>Sentimento expresso</h3>
+          <p id="sentiment-label"></p>
+          <p id="sentiment-evidence" class="note"></p>
+        </div>
+        <dl class="signals">
+          <div><dt>Pausa atual</dt><dd id="pause-signal">—</dd></div>
+          <div><dt>Áudio simultâneo</dt><dd id="overlap-signal">—</dd></div>
+          <div><dt>Seu ritmo estimado</dt><dd id="pace-signal">—</dd></div>
+        </dl>
+      </section>
+
       <section id="outcome" aria-labelledby="outcome-title" hidden>
         <h2 id="outcome-title">Resultado da sessão</h2>
         <p id="result" class="note"></p>
         <p id="summary" class="summary" hidden></p>
+        <details id="review-note" class="panel-section review-note" hidden>
+          <summary>Guardar nota na oportunidade</summary>
+          <form id="note-editor" class="panel-fields">
+            <label for="note-segment">Fala de referência</label>
+            <select id="note-segment" required></select>
+            <label for="note-text">Nota revisada</label>
+            <textarea id="note-text" rows="3" maxlength="500" required></textarea>
+            <button type="submit" class="secondary">Guardar nota</button>
+            <p id="note-notice" class="note" role="status"></p>
+          </form>
+        </details>
       </section>
 
       <section class="transcript" aria-labelledby="transcript-title">

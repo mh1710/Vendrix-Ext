@@ -1,4 +1,6 @@
 import { speakerLabel } from './protocol.js';
+import { bindMemoryPanel } from './memory-panel.js';
+import { bindCoachingPanel } from './coaching-panel.js';
 
 const elements = Object.fromEntries([
   'phase', 'elapsed', 'mic-level', 'meet-level', 'setup', 'meet-hint', 'authorize', 'consent',
@@ -19,6 +21,8 @@ let meeting = null;
 let micGranted = false;
 let pending = false;
 let formError;
+const memory = bindMemoryPanel(formatTime);
+const renderCoaching = bindCoachingPanel(formatTime);
 
 function request(type, fields = {}) {
   return chrome.runtime.sendMessage({ target: 'worker', type, windowId, ...fields });
@@ -32,6 +36,7 @@ function formatTime(milliseconds = 0) {
 
 function renderControls() {
   const locked = ['starting', 'recording', 'finishing'].includes(state.phase);
+  memory.hideDuringCapture(locked);
   elements.setup.hidden = locked;
   elements.start.hidden = locked;
   elements.start.disabled = locked || pending || !meeting || !micGranted || !elements.consent.checked;
@@ -56,8 +61,10 @@ function renderState() {
   elements.notice.hidden = !notice;
   if (elements.notice.textContent !== (notice ?? '')) elements.notice.textContent = notice ?? '';
   renderControls();
+  renderCoaching(state);
 
   const result = state.result;
+  memory.review(result, finalSegments);
   elements.outcome.hidden = !result;
   if (result) {
     const status = result.status === 'completed' ? 'Áudio salvo' : 'Áudio parcial salvo';
@@ -105,6 +112,7 @@ function renderSegments() {
 
   list.replaceChildren(fragment);
   elements['transcript-hint'].hidden = items.length > 0;
+  memory.review(state.result, finalSegments);
   if (stickToBottom) list.scrollTop = list.scrollHeight;
 }
 
@@ -208,11 +216,18 @@ chrome.runtime.onMessage.addListener((message, sender) => {
 
 elements.consent.addEventListener('change', renderControls);
 elements.start.addEventListener('click', async () => {
+  if (memory.busy) {
+    formError = 'Aguarde a memória comercial carregar ou terminar de salvar.';
+    renderState();
+    return;
+  }
   pending = true;
   formError = null;
   renderState();
   try {
-    const response = await request('start', { consentConfirmed: elements.consent.checked, meeting });
+    const response = await request('start', {
+      consentConfirmed: elements.consent.checked, meeting, opportunityId: memory.opportunityId,
+    });
     if (response.error) formError = response.error;
   } catch {
     formError = 'A Vendrix não conseguiu iniciar a sessão. Reabra o painel e tente novamente.';

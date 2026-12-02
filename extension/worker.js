@@ -43,7 +43,7 @@ async function requestOffscreen(type, fields = {}) {
   return chrome.runtime.sendMessage({ target: 'offscreen', type, ...fields });
 }
 
-async function start(windowId, consentConfirmed, confirmedMeeting) {
+async function start(windowId, consentConfirmed, confirmedMeeting, opportunityId) {
   if (consentConfirmed !== true) throw new Error('Confirme que todos concordaram com a gravação.');
   if (starting) throw new Error('A Vendrix já está iniciando uma sessão.');
   const request = { meeting: null, cancelled: false };
@@ -80,7 +80,7 @@ async function start(windowId, consentConfirmed, confirmedMeeting) {
       throw new Error('Clique no ícone da Vendrix na barra do Chrome com a reunião aberta e tente novamente.');
     }
     if (request.cancelled) throw new Error('A aba de reunião mudou.');
-    return await chrome.runtime.sendMessage({ target: 'offscreen', type: 'start', ...meeting, streamId });
+    return await chrome.runtime.sendMessage({ target: 'offscreen', type: 'start', ...meeting, streamId, opportunityId });
   } finally {
     starting = null;
   }
@@ -114,7 +114,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         await openDetachedPanel(message.windowId);
         return {};
       case 'snapshot': return requestOffscreen('snapshot');
-      case 'start': return start(message.windowId, message.consentConfirmed, message.meeting);
+      case 'start': return start(message.windowId, message.consentConfirmed, message.meeting, message.opportunityId);
       case 'stop': return requestOffscreen('stop');
       default: throw new Error('Comando desconhecido.');
     }

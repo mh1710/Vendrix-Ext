@@ -1,4 +1,5 @@
 export const STREAM_URL = 'ws://127.0.0.1:8787/v1/stream';
+export const MEMORY_URL = 'ws://127.0.0.1:8787/v1/memory';
 export const PROTOCOL_VERSION = 2;
 export const AUDIO_PACKET = 1;
 export const VIDEO_PACKET = 2;
