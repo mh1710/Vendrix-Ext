@@ -30,10 +30,23 @@ async function writeAll(file, buffer, position) {
   }
 }
 
-export async function createRecording(root, sessionId) {
+export async function createArchive(root, sessionId) {
   const directory = join(root, sessionId);
   await mkdir(root, { recursive: true, mode: 0o700 });
   await mkdir(directory, { mode: 0o700 });
+  return {
+    directory,
+    async writeArtifact(filename, content) {
+      const destination = join(directory, filename);
+      await writeFile(`${destination}.tmp`, content, { mode: 0o600 });
+      await rename(`${destination}.tmp`, destination);
+    },
+  };
+}
+
+export async function createRecording(root, sessionId) {
+  const archive = await createArchive(root, sessionId);
+  const { directory } = archive;
   const file = await open(join(directory, 'audio.wav'), 'wx', 0o600);
   let bytes = 0;
   let video;
@@ -46,6 +59,7 @@ export async function createRecording(root, sessionId) {
   }
 
   return {
+    ...archive,
     get durationMs() { return Math.round(bytes / BYTES_PER_FRAME / SAMPLE_RATE * 1000); },
     get videoBytes() { return videoBytes; },
     async append(pcm) {
@@ -76,11 +90,6 @@ export async function createRecording(root, sessionId) {
           }
         }
       }
-    },
-    async writeArtifact(filename, content) {
-      const destination = join(directory, filename);
-      await writeFile(`${destination}.tmp`, content, { mode: 0o600 });
-      await rename(`${destination}.tmp`, destination);
     },
   };
 }

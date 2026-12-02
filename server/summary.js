@@ -13,7 +13,7 @@ export async function summarizeMeeting({ model, segments, partial }) {
   const lines = segments.map((segment) => {
     const seconds = Math.floor(segment.startMs / 1000);
     const time = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-    return `[${time}] ${speakerLabel(segment.speakerId)}: ${segment.text}`;
+    return `[${time}] ${speakerLabel(segment.speakerId, segment.speakerName)}: ${segment.text}`;
   });
   const fullTranscript = lines.join('\n');
   const sampled = fullTranscript.length > model.summaryInputChars;

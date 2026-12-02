@@ -22,16 +22,23 @@
           </div>
           <time id="elapsed" class="elapsed">00:00</time>
         </div>
-        <div class="channels" aria-label="Níveis de áudio">
+        <div id="audio-channels" class="channels" aria-label="Níveis de áudio">
           <div class="channel"><label for="mic-level">Microfone</label><meter id="mic-level" min="0" max="1" value="0"></meter></div>
           <div class="channel"><label for="meet-level">Áudio da aba</label><meter id="meet-level" min="0" max="1" value="0"></meter></div>
         </div>
-        <p class="note video-info">A gravação inclui o vídeo exibido na aba do Meet.</p>
+        <p id="video-info" class="note video-info">A gravação inclui o vídeo exibido na aba do Meet.</p>
         <div id="setup" class="setup">
           <p id="meet-hint">Abra uma aba de reunião do Google Meet.</p>
+          <div class="panel-fields">
+            <label for="capture-mode">Origem da gravação</label>
+            <select id="capture-mode">
+              <option value="browser">Aba do Chrome</option>
+              <option value="attendee">Bot Attendee</option>
+            </select>
+          </div>
           <a id="authorize" href="microphone.html" target="_blank" rel="noopener">Autorizar microfone</a>
-          <label class="consent"><input id="consent" type="checkbox"> <span>Todos concordaram com a gravação e o processamento do áudio e do vídeo da reunião.</span></label>
-          <p class="note">O mudo do Meet não desliga o microfone da Vendrix.</p>
+          <label class="consent"><input id="consent" type="checkbox"> <span id="consent-label">Todos concordaram com a gravação e o processamento do áudio e do vídeo da reunião.</span></label>
+          <p id="capture-hint" class="note">O mudo do Meet não desliga o microfone da Vendrix.</p>
         </div>
         <button id="start" type="button" disabled>Iniciar gravação</button>
         <button id="stop" type="button" class="stop" hidden>Encerrar gravação</button>
@@ -80,7 +87,7 @@
           <p id="sentiment-label"></p>
           <p id="sentiment-evidence" class="note"></p>
         </div>
-        <dl class="signals">
+        <dl id="audio-signals" class="signals">
           <div><dt>Pausa atual</dt><dd id="pause-signal">—</dd></div>
           <div><dt>Áudio simultâneo</dt><dd id="overlap-signal">—</dd></div>
           <div><dt>Seu ritmo estimado</dt><dd id="pace-signal">—</dd></div>

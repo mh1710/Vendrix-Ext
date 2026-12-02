@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
-import { AUDIO_PACKET, BYTES_PER_FRAME, MAX_VIDEO_CHUNK_BYTES, PROTOCOL_VERSION, SAMPLES_PER_BLOCK, SEQUENCE_BYTES, VIDEO_PACKET } from '../extension/protocol.js';
-import { createRecording } from './recording.js';
+import { AUDIO_PACKET, BYTES_PER_FRAME, MAX_VIDEO_CHUNK_BYTES, MEET_ROOM_PATH, PROTOCOL_VERSION, SAMPLES_PER_BLOCK, SEQUENCE_BYTES, VIDEO_PACKET } from '../extension/protocol.js';
+import { createArchive, createRecording } from './recording.js';
 import { openDeepgramTrack } from './deepgram.js';
+import { AttendeeError, createAttendeeClient } from './attendee.js';
+import { createAttendeeMeeting } from './attendee-session.js';
 import { summarizeMeeting } from './summary.js';
 import { createTextModel } from './models.js';
 import { createMemoryStore, MemoryError } from './memory.js';
@@ -84,32 +86,68 @@ function serveSession(socket, config, release) {
     if (message?.type !== 'session.start' || ![1, PROTOCOL_VERSION].includes(message.version) || message.consentConfirmed !== true) {
       throw new ProtocolError('Confirmação de gravação ou versão da extensão inválida.');
     }
+    const captureMode = message.captureMode ?? 'browser';
+    if (captureMode !== 'browser' && captureMode !== 'attendee') throw new ProtocolError('Origem de captura inválida.');
+    const usesAttendee = captureMode === 'attendee';
+    if (usesAttendee) {
+      if (!config.attendee) throw new ProtocolError('Configure ATTENDEE_API_KEY no servidor para usar o bot.');
+      if (message.version !== PROTOCOL_VERSION || typeof message.meetingPath !== 'string' || !MEET_ROOM_PATH.test(message.meetingPath)) {
+        throw new ProtocolError('Selecione uma reunião válida do Google Meet para o bot.');
+      }
+    }
     const opportunityId = message.opportunityId;
     if (opportunityId != null && (!config.memory || typeof opportunityId !== 'string' || !opportunityId)) {
       throw new ProtocolError('Selecione uma oportunidade cadastrada na memória comercial.');
     }
+    clearTimeout(timer);
     const memory = config.memory ? await config.memory.snapshot(opportunityId) : { opportunity: null, sources: [] };
+    if (sealed) return;
     const sessionId = randomUUID();
+    const recording = await (usesAttendee ? createArchive : createRecording)(config.recordingsDir, sessionId);
     session = {
-      sessionId, version: message.version, startedAt: new Date().toISOString(), nextSequence: 0, lastProgressMs: 0,
-      recording: await createRecording(config.recordingsDir, sessionId),
+      sessionId, captureMode, version: message.version, startedAt: new Date().toISOString(), nextSequence: 0, lastProgressMs: 0,
+      recording,
       segments: [], transcribers: {}, trackFailures: {}, shortBlock: false,
-      opportunity: memory.opportunity, signals: createSpeechSignals(),
+      opportunity: memory.opportunity, signals: usesAttendee ? null : createSpeechSignals(),
     };
-    const { recording, startedAt, opportunity } = session;
-    await recording.writeArtifact('metadata.json', JSON.stringify({ sessionId, startedAt, opportunity, status: 'recording' }, null, 2));
-    if (config.createTranscriber) {
-      if (config.model) {
-        session.coaching = createCoaching({
-          model: config.model, memory,
-          getAudioState() {
-            const atMs = recording.durationMs;
-            return { atMs, signals: session.signals.snapshot(atMs) };
-          },
-          onAnalysis: (analysis) => send(socket, 'coaching.analysis', { analysis }),
-          onIssue: (message) => send(socket, 'coaching.warning', { message }),
-        });
-      }
+    const { startedAt, opportunity } = session;
+    const transcriptionEnabled = usesAttendee || config.createTranscriber;
+    if (transcriptionEnabled && config.model) {
+      session.coaching = createCoaching({
+        model: config.model, memory,
+        getAudioState: usesAttendee ? undefined : () => {
+          const atMs = recording.durationMs;
+          return { atMs, signals: session.signals.snapshot(atMs) };
+        },
+        onAnalysis: (analysis) => send(socket, 'coaching.analysis', { analysis }),
+        onIssue: (message) => send(socket, 'coaching.warning', { message }),
+      });
+    }
+    const metadata = {
+      sessionId, captureMode, startedAt, opportunity, consentConfirmed: true,
+      status: usesAttendee ? 'starting' : 'recording',
+    };
+    if (usesAttendee) {
+      session.attendee = createAttendeeMeeting({
+        client: config.attendee, meetingPath: message.meetingPath, sessionId, archive: recording,
+        onState: (state) => send(socket, 'attendee.state', { state }),
+        onProgress: (durationMs) => send(socket, 'session.progress', { durationMs }),
+        onSegment(segment) {
+          session.coaching?.add(segment);
+          send(socket, 'transcript.segment', { segment });
+        },
+        onWarning: (message) => send(socket, 'session.warning', { message }),
+        onEnd: scheduleEnd,
+      });
+    }
+    await recording.writeArtifact('metadata.json', JSON.stringify(metadata, null, 2));
+    let botState;
+    if (usesAttendee) {
+      if (sealed) return;
+      const bot = await session.attendee.open();
+      botState = bot.state;
+      await recording.writeArtifact('metadata.json', JSON.stringify({ ...metadata, bot }, null, 2));
+    } else if (config.createTranscriber) {
       for (const track of ['mic', 'meet']) {
         session.transcribers[track] = config.createTranscriber({
           track,
@@ -132,11 +170,13 @@ function serveSession(socket, config, release) {
         });
       }
     }
+    if (sealed) return;
     send(socket, 'session.ready', {
-      sessionId, opportunity, transcription: config.createTranscriber ? 'enabled' : 'disabled',
+      sessionId, opportunity, captureMode, botState, transcription: transcriptionEnabled ? 'enabled' : 'disabled',
       coachingProvider: session.coaching ? config.model.label : null,
     });
-    if (!sealed) resetIdleTimeout();
+    if (usesAttendee) session.attendee.start();
+    else resetIdleTimeout();
   }
 
   function resetIdleTimeout() {
@@ -146,6 +186,7 @@ function serveSession(socket, config, release) {
 
   async function receiveMedia(data) {
     if (!session) throw new ProtocolError('Abra a sessão antes de enviar mídia.');
+    if (session.captureMode === 'attendee') throw new ProtocolError('A mídia desta sessão é capturada pelo Attendee.');
     if (session.version === 1) return receiveAudio(data);
     const payload = data.subarray(1);
     if (data[0] === AUDIO_PACKET) return receiveAudio(payload);
@@ -193,34 +234,56 @@ function serveSession(socket, config, release) {
         return;
       }
 
-      const { recording, sessionId, startedAt, segments, trackFailures, transcribers, opportunity, signals } = session;
+      const { recording, sessionId, startedAt, captureMode, transcribers, opportunity, signals } = session;
       const stoppedAt = new Date().toISOString();
       const analyses = session.coaching?.stop() ?? [];
-      const drain = Promise.all(Object.values(transcribers).map((track) => track.finish()));
-      await recording.finalize();
-      await drain;
+      const artifacts = { transcript: 'transcript.json', insights: 'insights.json' };
+      let { segments, trackFailures } = session;
+      let status = reason === 'manual' ? 'completed' : 'interrupted';
+      let bot;
+      let durationMs;
+      let transcription;
+      let videoBytes;
+      let channels;
+      if (session.attendee) {
+        send(socket, 'session.finalizing');
+        const capture = await session.attendee.finish();
+        ({ bot, segments, durationMs, transcription, videoBytes, failures: trackFailures } = capture);
+        status = ['manual', 'attendee-ended'].includes(reason) && bot?.state === 'ended' && videoBytes ? 'completed' : 'interrupted';
+        channels = ['audio', 'video'];
+        if (videoBytes) artifacts.video = 'recording.mp4';
+        const issue = trackFailures.bot || trackFailures.video || trackFailures.transcript;
+        if (issue) send(socket, 'session.warning', { message: issue });
+      } else {
+        const drain = Promise.all(Object.values(transcribers).map((track) => track.finish()));
+        await recording.finalize();
+        await drain;
+        durationMs = recording.durationMs;
+        transcription = !config.createTranscriber ? 'disabled' : Object.keys(trackFailures).length ? 'partial' : 'complete';
+        artifacts.audio = 'audio.wav';
+        channels = ['mic', 'meet'];
+        if (session.version === PROTOCOL_VERSION) {
+          videoBytes = recording.videoBytes;
+          if (videoBytes > 0) artifacts.video = 'video.webm';
+          channels.push('video');
+        }
+      }
       segments.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
-      const durationMs = recording.durationMs;
-      const status = reason === 'manual' ? 'completed' : 'interrupted';
-      const transcription = !config.createTranscriber ? 'disabled' : Object.keys(trackFailures).length ? 'partial' : 'complete';
       const result = {
-        sessionId, status, reason, durationMs, transcription, opportunity, segmentCount: segments.length,
+        sessionId, captureMode, status, reason, durationMs, transcription, opportunity, segmentCount: segments.length,
         summaryStatus: config.summarize ? (segments.length ? 'pending' : 'no-transcript') : 'disabled',
       };
-      const artifacts = { audio: 'audio.wav', transcript: 'transcript.json', insights: 'insights.json' };
-      const channels = ['mic', 'meet'];
-      if (session.version === PROTOCOL_VERSION) {
-        result.videoBytes = recording.videoBytes;
-        result.videoStatus = recording.videoBytes === 0 ? 'missing' : status === 'completed' ? 'complete' : 'partial';
-        channels.push('video');
-        if (recording.videoBytes > 0) artifacts.video = 'video.webm';
+      if (videoBytes !== undefined) {
+        result.videoBytes = videoBytes;
+        result.videoStatus = videoBytes === 0 ? 'missing' : status === 'completed' ? 'complete' : 'partial';
       }
       const metadata = () => JSON.stringify({
-        ...result, startedAt, stoppedAt, consentConfirmed: true, channels, artifacts, trackFailures,
+        ...result, startedAt, stoppedAt, consentConfirmed: true, channels, artifacts, trackFailures, bot,
       }, null, 2);
       await recording.writeArtifact('transcript.json', JSON.stringify({ sessionId, transcription, segments }, null, 2));
       await recording.writeArtifact('insights.json', JSON.stringify({
-        sessionId, opportunity, provider: session.coaching ? config.model.name : null, signals: signals.archive(durationMs), analyses,
+        sessionId, opportunity, provider: session.coaching ? config.model.name : null,
+        signals: signals?.archive(durationMs) ?? null, analyses,
       }, null, 2));
       await recording.writeArtifact('metadata.json', metadata());
 
@@ -273,9 +336,14 @@ function serveSession(socket, config, release) {
           else throw new ProtocolError('Comando inválido durante a gravação.');
         }
       } catch (error) {
-        const protocol = error instanceof ProtocolError || error instanceof MemoryError;
-        if (!protocol) console.error(`Falha ao processar a gravação (${error.code ?? error.name}).`);
-        await finish(protocol ? 'protocol-error' : 'server-error', protocol ? error.message : 'O servidor encontrou um erro ao gravar o áudio.');
+        if (error instanceof AttendeeError) {
+          send(socket, 'session.error', { message: error.message });
+          await finish('attendee-start-error');
+          return;
+        }
+        const expected = error instanceof ProtocolError || error instanceof MemoryError;
+        if (!expected) console.error(`Falha ao processar a gravação (${error.code ?? error.name}).`);
+        await finish(expected ? 'protocol-error' : 'server-error', expected ? error.message : 'O servidor encontrou um erro durante a captura.');
       }
     });
   });
@@ -287,9 +355,10 @@ function serveSession(socket, config, release) {
   };
 }
 
-export function createVendrixServer({ recordingsDir = DEFAULT_DIRECTORY, extensionId, createTranscriber, summarize, model } = {}) {
+export function createVendrixServer({ recordingsDir = DEFAULT_DIRECTORY, extensionId, createTranscriber, summarize, model, attendee } = {}) {
   if (extensionId && !extensionIdPattern.test(extensionId)) throw new Error('VENDRIX_EXTENSION_ID inválido.');
-  if ((createTranscriber || summarize || model) && !extensionId) throw new Error('Defina VENDRIX_EXTENSION_ID ao usar provedores externos.');
+  if ((createTranscriber || summarize || model || attendee?.key) && !extensionId) throw new Error('Defina VENDRIX_EXTENSION_ID ao usar provedores externos.');
+  const attendeeClient = attendee?.key ? createAttendeeClient(attendee) : null;
   const memory = extensionId ? createMemoryStore(recordingsDir) : null;
   const summary = summarize ?? (model ? (input) => summarizeMeeting({ ...input, model }) : undefined);
   const http = createServer((request, response) => {
@@ -320,7 +389,7 @@ export function createVendrixServer({ recordingsDir = DEFAULT_DIRECTORY, extensi
         socket.close();
         return;
       }
-      active = serveSession(socket, { recordingsDir, createTranscriber, summarize: summary, model, memory }, () => { active = null; });
+      active = serveSession(socket, { recordingsDir, createTranscriber, summarize: summary, model, memory, attendee: attendeeClient }, () => { active = null; });
     });
   });
 
@@ -348,7 +417,7 @@ export function createVendrixServer({ recordingsDir = DEFAULT_DIRECTORY, extensi
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { VENDRIX_EXTENSION_ID, DEEPGRAM_API_KEY, VENDRIX_RECORDINGS_DIR } = process.env;
+  const { VENDRIX_EXTENSION_ID, DEEPGRAM_API_KEY, VENDRIX_RECORDINGS_DIR, ATTENDEE_API_KEY, ATTENDEE_BASE_URL, ATTENDEE_BOT_NAME } = process.env;
   try {
     const model = createTextModel();
     const server = createVendrixServer({
@@ -356,10 +425,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       extensionId: VENDRIX_EXTENSION_ID,
       createTranscriber: DEEPGRAM_API_KEY ? (callbacks) => openDeepgramTrack({ ...callbacks, key: DEEPGRAM_API_KEY }) : undefined,
       model,
+      attendee: { key: ATTENDEE_API_KEY, baseUrl: ATTENDEE_BASE_URL, botName: ATTENDEE_BOT_NAME },
     });
     const port = await server.listen();
     console.log(`Vendrix em ws://127.0.0.1:${port}/v1/stream`);
     console.log(DEEPGRAM_API_KEY ? 'Modo de transcrição ao vivo ativado.' : 'Modo local: gravação de áudio e vídeo ativada.');
+    if (ATTENDEE_API_KEY) console.log('Captura por bot Attendee ativada.');
     if (model) console.log(`IA para copiloto e resumo: ${model.label}.`);
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { void server.close(); });
   } catch (error) {

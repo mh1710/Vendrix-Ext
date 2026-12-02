@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -31,7 +32,7 @@ async function connect(url) {
   return { socket, events };
 }
 
-function waitFor(socket, type) {
+function waitFor(socket, type, matches = () => true) {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => { cleanup(); reject(new Error(`Evento não recebido: ${type}`)); }, 3000);
     function cleanup() {
@@ -41,7 +42,7 @@ function waitFor(socket, type) {
     }
     function handleMessage(data) {
       const event = JSON.parse(data.toString());
-      if (event.type !== type) return;
+      if (event.type !== type || !matches(event)) return;
       cleanup();
       resolve(event);
     }
@@ -304,4 +305,224 @@ test('retains received video and marks it partial after a disconnect', async (t)
   assert.equal(metadata.reason, 'connection-lost');
   assert.equal(metadata.videoStatus, 'partial');
   assert.deepEqual(await readFile(join(directory, 'video.webm')), header);
+});
+
+const attendeeBotId = 'bot_vendrix_test';
+const mp4Fixture = Buffer.from('000000186674797069736f6d0000020069736f6d69736f32', 'hex');
+const attendeeStart = Date.now() - 10_000;
+const attendeeStartMessage = { captureMode: 'attendee', meetingPath: '/abc-defg-hij' };
+
+function caption(speaker_uuid, speaker_name, relativeMs, transcript) {
+  return {
+    speaker_uuid, speaker_name, timestamp_ms: attendeeStart + relativeMs, duration_ms: 280,
+    transcription: { transcript },
+  };
+}
+
+async function setupAttendee(t, options = {}) {
+  const fixture = { state: 'waiting_room', rows: [], requests: [], video: mp4Fixture, leaves: 0 };
+  const endpoint = '/api/v1/bots';
+  const provider = createServer(async (request, response) => {
+    const url = new URL(request.url, fixture.baseUrl);
+    fixture.requests.push({
+      method: request.method, path: url.pathname, query: url.search, authorization: request.headers.authorization,
+    });
+    const json = (code, value) => {
+      response.writeHead(code, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify(value));
+    };
+    const details = () => ({
+      id: attendeeBotId, state: fixture.state,
+      events: [{ type: 'recording_permission_granted', created_at: new Date(attendeeStart).toISOString() }],
+      transcription_state: 'complete',
+    });
+    if (url.pathname === endpoint && request.method === 'POST') {
+      const body = [];
+      for await (const chunk of request) body.push(chunk);
+      fixture.created = JSON.parse(Buffer.concat(body).toString());
+      await fixture.holdCreate?.();
+      if (fixture.createStatus === 503) return json(503, {});
+      return json(201, details());
+    }
+    if (url.pathname === endpoint) {
+      return json(200, { results: [
+        { id: 'bot_other', state: 'joined_recording', meeting_url: 'https://meet.google.com/abc-defg-hij', deduplication_key: 'other-session' },
+        { ...details(), ...fixture.created },
+      ] });
+    }
+    const botPath = `${endpoint}/${attendeeBotId}`;
+    if (url.pathname === botPath) return json(200, details());
+    if (url.pathname === `${botPath}/transcript`) return json(200, fixture.rows);
+    if (url.pathname === `${botPath}/leave` && request.method === 'POST') {
+      fixture.leaves++;
+      fixture.state = 'ended';
+      return json(200, details());
+    }
+    if (url.pathname === `${botPath}/recording`) {
+      return json(200, { url: `${fixture.baseUrl}/signed.mp4?signature=test`, start_timestamp_ms: attendeeStart });
+    }
+    if (url.pathname === '/signed.mp4') {
+      response.writeHead(200, { 'Content-Type': 'video/mp4' });
+      response.write(fixture.video.subarray(0, 5));
+      setImmediate(() => response.end(fixture.video.subarray(5)));
+      return;
+    }
+    json(404, {});
+  });
+  provider.listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  fixture.baseUrl = `http://127.0.0.1:${provider.address().port}`;
+  const vendrix = await setup(t, {
+    attendee: { baseUrl: fixture.baseUrl, key: 'test-key', pollMs: 25, finalizeMs: 300 },
+    ...options,
+  });
+  t.after(() => new Promise((resolve) => provider.close(resolve)));
+  return { ...vendrix, fixture };
+}
+
+test('shows named Attendee captions and coaching, updates them in place and saves the MP4 and summary', async (t) => {
+  const { url, recordingsDir, fixture } = await setupAttendee(t, {
+    model: {
+      name: 'groq', label: 'Groq', summaryInputChars: 6000,
+      async generate({ input, json }) {
+        if (!json) {
+          assert.match(input.transcript, /Ana: O prazo de homologação nos preocupa\./);
+          assert.match(input.transcript, /Bruno: Podemos revisar o cronograma\./);
+          return 'Resumo da reunião com Ana e Bruno.';
+        }
+        assert.equal(input.opportunity, 'Piloto comercial');
+        assert.equal(input.sources.some((source) => source.kind === 'signal'), false);
+        const evidence = input.transcript.find((segment) => segment.speaker === 'Ana');
+        return JSON.stringify({
+          suggestion: { text: 'Qual prazo é viável?', evidenceIds: [evidence.id] },
+          sentiment: { label: 'concern', segmentId: evidence.id },
+        });
+      },
+    },
+  });
+  const { result: opportunity } = await memoryCall(url, { type: 'memory.saveOpportunity', name: 'Piloto comercial', context: 'Homologação em curso.' });
+  const { socket, events } = await connect(url);
+  const ready = await start(socket, true, PROTOCOL_VERSION, { ...attendeeStartMessage, opportunityId: opportunity.id });
+  assert.equal(ready.botState, 'waiting_room');
+  assert.equal(ready.captureMode, 'attendee');
+  assert.equal(fixture.created.meeting_url, 'https://meet.google.com/abc-defg-hij');
+  assert.equal(fixture.created.deduplication_key, ready.sessionId);
+  assert.equal(fixture.created.recording_settings.format, 'mp4');
+  assert.equal(fixture.created.transcription_settings.meeting_closed_captions.google_meet_language, 'pt-BR');
+
+  const ana = caption('p1', 'Ana', 300, 'O prazo');
+  fixture.rows = [ana, caption('p2', 'Bruno', 900, 'Podemos revisar o cronograma.')];
+  const active = waitFor(socket, 'attendee.state', (event) => event.state === 'joined_recording');
+  const interim = waitFor(socket, 'transcript.segment', ({ segment }) => segment.speakerName === 'Ana');
+  fixture.state = 'joined_recording';
+  await active;
+  const { segment: first } = await interim;
+  const updated = waitFor(socket, 'transcript.segment', ({ segment }) => segment.text.includes('homologação'));
+  fixture.rows[0] = caption('p1', 'Ana', 300, 'O prazo de homologação nos preocupa.');
+  const { segment: revision } = await updated;
+  assert.equal(revision.id, first.id);
+  const { analysis } = await waitFor(socket, 'coaching.analysis');
+  assert.equal(analysis.sentiment.evidence.label, 'Ana');
+  assert.equal(analysis.suggestion.evidence[0].id, revision.id);
+  assert.ok(fixture.requests.some(({ query }) => query.startsWith('?updated_after=')));
+
+  const finished = waitFor(socket, 'session.finished');
+  socket.send(JSON.stringify({ type: 'session.end', reason: 'manual' }));
+  const { result } = await finished;
+  assert.equal(result.status, 'completed');
+  assert.equal(result.videoStatus, 'complete');
+  assert.equal(result.transcription, 'complete');
+  assert.equal(result.segmentCount, 2);
+  assert.equal(result.summary, 'Resumo da reunião com Ana e Bruno.');
+  assert.equal(fixture.leaves, 1);
+  assert.equal(events.filter(({ type }) => type === 'transcript.segment').length, 3);
+  assert.equal(fixture.requests.find(({ path }) => path === '/signed.mp4').authorization, undefined);
+  assert.equal(fixture.requests[0].authorization, 'Token test-key');
+
+  const directory = join(recordingsDir, ready.sessionId);
+  assert.deepEqual(await readFile(join(directory, 'recording.mp4')), mp4Fixture);
+  const metadata = JSON.parse(await readFile(join(directory, 'metadata.json'), 'utf8'));
+  assert.deepEqual(metadata.bot, { id: attendeeBotId, state: 'ended' });
+  assert.equal(metadata.artifacts.video, 'recording.mp4');
+  assert.equal(metadata.artifacts.audio, undefined);
+  const transcript = JSON.parse(await readFile(join(directory, 'transcript.json'), 'utf8'));
+  assert.deepEqual(transcript.segments.map(({ speakerName, startMs }) => [speakerName, startMs]), [['Ana', 300], ['Bruno', 900]]);
+  const note = await memoryCall(url, {
+    type: 'memory.saveNote', opportunityId: opportunity.id, sessionId: ready.sessionId,
+    segmentId: revision.id, text: 'Validar o prazo de homologação.',
+  });
+  assert.ok(note.result);
+});
+
+test('does not call Attendee without consent or for a meeting outside Google Meet', async (t) => {
+  const { url, recordingsDir, fixture } = await setupAttendee(t);
+  for (const [consentConfirmed, fields] of [
+    [false, attendeeStartMessage],
+    [true, { ...attendeeStartMessage, meetingPath: 'https://example.org/abc-defg-hij' }],
+  ]) {
+    const { socket } = await connect(url);
+    const issue = waitFor(socket, 'session.error');
+    socket.send(JSON.stringify({ type: 'session.start', version: PROTOCOL_VERSION, consentConfirmed, ...fields }));
+    await issue;
+    await once(socket, 'close');
+  }
+  assert.deepEqual(fixture.requests, []);
+  assert.deepEqual(await readdir(recordingsDir), []);
+});
+
+test('asks a newly created Attendee bot to leave after the client disconnects during creation', async (t) => {
+  const { url, server, recordingsDir, fixture } = await setupAttendee(t);
+  const posted = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  fixture.holdCreate = () => {
+    posted.resolve();
+    return release.promise;
+  };
+  const { socket } = await connect(url);
+  socket.send(JSON.stringify({ type: 'session.start', version: PROTOCOL_VERSION, consentConfirmed: true, ...attendeeStartMessage }));
+  await posted.promise;
+  socket.close();
+  await once(socket, 'close');
+  release.resolve();
+  await server.close();
+  assert.equal(fixture.leaves, 1);
+  const [sessionId] = await readdir(recordingsDir);
+  const metadata = JSON.parse(await readFile(join(recordingsDir, sessionId, 'metadata.json'), 'utf8'));
+  assert.equal(metadata.reason, 'connection-lost');
+  assert.equal(metadata.bot.id, attendeeBotId);
+});
+
+test('recovers an uncertain Attendee create response using only the bot for this session', async (t) => {
+  const { url, fixture } = await setupAttendee(t);
+  fixture.createStatus = 503;
+  const { socket } = await connect(url);
+  const { sessionId } = await start(socket, true, PROTOCOL_VERSION, attendeeStartMessage);
+  const done = waitFor(socket, 'session.finished');
+  socket.send(JSON.stringify({ type: 'session.end', reason: 'manual' }));
+  await done;
+  const creations = fixture.requests.filter(({ method, path }) => method === 'POST' && path === '/api/v1/bots');
+  assert.equal(creations.length, 1);
+  assert.equal(fixture.requests.find(({ path, method }) => path === '/api/v1/bots' && method === 'GET').query,
+    `?deduplication_key=${sessionId}`);
+  assert.equal(fixture.leaves, 1);
+  assert.equal(fixture.requests.some(({ path }) => path.includes('bot_other')), false);
+});
+
+test('finalizes automatically when Attendee ends and keeps the transcript if the MP4 is invalid', async (t) => {
+  const { url, recordingsDir, fixture } = await setupAttendee(t);
+  fixture.video = Buffer.from('<html>missing</html>');
+  fixture.rows = [caption('p1', 'Ana', 300, 'Proposta revisada.')];
+  const { socket } = await connect(url);
+  const { sessionId } = await start(socket, true, PROTOCOL_VERSION, attendeeStartMessage);
+  const finished = waitFor(socket, 'session.finished');
+  fixture.state = 'ended';
+  const { result } = await finished;
+  assert.equal(result.reason, 'attendee-ended');
+  assert.equal(result.status, 'interrupted');
+  assert.equal(result.videoStatus, 'missing');
+  assert.equal(result.transcription, 'complete');
+  assert.equal(result.segmentCount, 1);
+  assert.equal(fixture.leaves, 0);
+  const files = await readdir(join(recordingsDir, sessionId));
+  assert.deepEqual(files.sort(), ['insights.json', 'metadata.json', 'transcript.json']);
 });

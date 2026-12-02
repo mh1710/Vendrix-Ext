@@ -1,12 +1,12 @@
-import { AUDIO_PACKET, MAX_VIDEO_CHUNK_BYTES, PROTOCOL_VERSION, SAMPLE_RATE, STREAM_URL, VIDEO_PACKET } from './protocol.js';
+import { AUDIO_PACKET, MAX_VIDEO_CHUNK_BYTES, PROTOCOL_VERSION, SAMPLE_RATE, STREAM_URL, TRANSCRIPT_HISTORY_LIMIT, VIDEO_PACKET } from './protocol.js';
 
 const BUFFER_LIMIT = 2 * 1024 * 1024;
 const AUDIO_TAG = Uint8Array.of(AUDIO_PACKET);
 const VIDEO_TAG = Uint8Array.of(VIDEO_PACKET);
-const HISTORY_LIMIT = 100;
+const BOT_FINAL_STATES = new Set(['leaving', 'post_processing', 'ended', 'fatal_error', 'data_deleted']);
 let current;
 let state = { phase: 'idle' };
-let segments = [];
+const segments = new Map();
 const partials = new Map();
 
 function publish(type, payload) {
@@ -47,6 +47,13 @@ function fail(session, message) {
   settle(session, { phase: 'error', message });
 }
 
+function waitForFinish(session) {
+  if (session.finishTimer) return;
+  session.finishTimer = setTimeout(() => {
+    fail(session, 'O servidor demorou para responder. Confira os arquivos da sessão no servidor.');
+  }, session.captureMode === 'attendee' ? 360_000 : 50_000);
+}
+
 function endTransmission(session, reason) {
   if (current !== session || session.ended) return;
   session.ended = true;
@@ -57,15 +64,16 @@ function endTransmission(session, reason) {
     return;
   }
   session.socket.send(JSON.stringify({ type: 'session.end', reason }));
-  session.finishTimer = setTimeout(() => {
-    fail(session, 'O servidor demorou para responder. Confira os arquivos da sessão no servidor.');
-  }, 50_000);
+  waitForFinish(session);
 }
 
 function stop(session, reason) {
   if (current !== session || !session) return;
   if (state.phase === 'starting') {
-    fail(session, 'A captura foi cancelada antes de começar.');
+    const message = session.captureMode === 'attendee'
+      ? 'Solicitação cancelada. O servidor vai retirar o bot caso ele tenha sido criado.'
+      : 'A captura foi cancelada antes de começar.';
+    fail(session, message);
     return;
   }
   if (state.phase === 'finishing') {
@@ -80,7 +88,7 @@ function stop(session, reason) {
   }
   update({ phase: 'finishing', peaks: [0, 0] });
   session.stopReason = reason;
-  if (reason === 'backpressure' || reason === 'tab-changed') {
+  if (session.captureMode === 'attendee' || reason === 'backpressure' || reason === 'tab-changed') {
     endTransmission(session, reason);
     return;
   }
@@ -108,6 +116,18 @@ function handleServer(session, event) {
     case 'session.progress':
       update({ durationMs: event.durationMs, signals: event.signals });
       break;
+    case 'session.finalizing':
+      update({ phase: 'finishing' });
+      waitForFinish(session);
+      break;
+    case 'attendee.state':
+      if (BOT_FINAL_STATES.has(event.state)) {
+        update({ botState: event.state, phase: 'finishing' });
+        waitForFinish(session);
+      } else {
+        update({ botState: event.state });
+      }
+      break;
     case 'coaching.analysis':
       update({ analysis: event.analysis, coachingWarning: null });
       break;
@@ -117,8 +137,8 @@ function handleServer(session, event) {
     case 'transcript.segment': {
       const { segment } = event;
       if (segment.final) {
-        segments.push(segment);
-        if (segments.length > HISTORY_LIMIT) segments.shift();
+        segments.set(segment.id, segment);
+        if (segments.size > TRANSCRIPT_HISTORY_LIMIT) segments.delete(segments.keys().next().value);
         partials.delete(segment.track);
       } else {
         partials.set(segment.track, segment);
@@ -144,9 +164,11 @@ function prepareSocket(session) {
   return new Promise((resolve, reject) => {
     session.ready = resolve;
     socket.addEventListener('open', () => {
-      socket.send(JSON.stringify({
+      const message = {
         type: 'session.start', version: PROTOCOL_VERSION, consentConfirmed: true, opportunityId: session.opportunityId,
-      }));
+      };
+      if (session.captureMode === 'attendee') Object.assign(message, { captureMode: 'attendee', meetingPath: session.path });
+      socket.send(JSON.stringify(message));
     });
     socket.addEventListener('message', ({ data }) => handleServer(session, JSON.parse(data)));
     socket.addEventListener('close', () => {
@@ -223,14 +245,29 @@ function prepareVideo(session, meet) {
   return recorder;
 }
 
-async function start({ tabId, path, streamId, opportunityId }) {
+async function start({ tabId, path, streamId, opportunityId, captureMode = 'browser' }) {
   if (current) throw new Error('Já existe uma captura ativa.');
-  const session = { tabId, path, opportunityId, streams: [], contexts: [], lastMeterUpdate: 0 };
+  const session = { tabId, path, opportunityId, captureMode, streams: [], contexts: [], lastMeterUpdate: 0 };
   current = session;
-  segments = [];
+  segments.clear();
   partials.clear();
   state = { phase: 'idle' };
-  update({ phase: 'starting' });
+  update({ phase: 'starting', captureMode });
+  if (captureMode === 'attendee') {
+    session.startTimer = setTimeout(() => fail(session, 'O servidor demorou para responder ao pedido de entrada do bot.'), 25_000);
+    try {
+      const ready = await prepareSocket(session);
+      if (current !== session) return;
+      clearTimeout(session.startTimer);
+      update({
+        phase: 'recording', sessionId: ready.sessionId, botState: ready.botState, transcription: ready.transcription,
+        opportunity: ready.opportunity, coachingProvider: ready.coachingProvider,
+      });
+    } catch (error) {
+      fail(session, error.message);
+    }
+    return;
+  }
   session.startTimer = setTimeout(() => fail(session, 'A captura não iniciou. Verifique o microfone e o servidor local.'), 15_000);
 
   let stage = 'áudio e vídeo da aba';
@@ -295,7 +332,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message.target !== 'offscreen' || sender.id !== chrome.runtime.id || sender.tab) return;
   switch (message.type) {
     case 'snapshot':
-      respond({ state, segments: [...segments, ...partials.values()] });
+      respond({ state, segments: [...segments.values(), ...partials.values()] });
       break;
     case 'start':
       start(message).then(() => respond({ state }), (error) => respond({ error: error.message }));

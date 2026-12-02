@@ -1,3 +1,5 @@
+import { MEET_ROOM_PATH } from './protocol.js';
+
 const offscreenUrl = chrome.runtime.getURL('offscreen.html');
 const panelUrl = chrome.runtime.getURL('panel.html');
 let starting;
@@ -9,9 +11,8 @@ chrome.action.onClicked.addListener((tab) => {
 function meetingPath(value) {
   if (!value) return null;
   const url = new URL(value);
-  return url.origin === 'https://meet.google.com' && /^\/[a-z]{3}-[a-z]{4}-[a-z]{3}\/?$/.test(url.pathname)
-    ? url.pathname.replace(/\/$/, '')
-    : null;
+  const path = url.pathname.replace(/\/$/, '');
+  return url.origin === 'https://meet.google.com' && MEET_ROOM_PATH.test(path) ? path : null;
 }
 
 async function activeMeeting(windowId) {
@@ -43,8 +44,9 @@ async function requestOffscreen(type, fields = {}) {
   return chrome.runtime.sendMessage({ target: 'offscreen', type, ...fields });
 }
 
-async function start(windowId, consentConfirmed, confirmedMeeting, opportunityId) {
+async function start(windowId, consentConfirmed, confirmedMeeting, opportunityId, captureMode = 'browser') {
   if (consentConfirmed !== true) throw new Error('Confirme que todos concordaram com a gravação.');
+  if (!['browser', 'attendee'].includes(captureMode)) throw new Error('Escolha uma origem de captura.');
   if (starting) throw new Error('A Vendrix já está iniciando uma sessão.');
   const request = { meeting: null, cancelled: false };
   starting = request;
@@ -64,7 +66,7 @@ async function start(windowId, consentConfirmed, confirmedMeeting, opportunityId
       await chrome.offscreen.createDocument({
         url: 'offscreen.html',
         reasons: ['USER_MEDIA'],
-        justification: 'Gravar o microfone e o áudio e vídeo da aba do Google Meet após a confirmação do usuário.',
+        justification: 'Manter a sessão de gravação autorizada do Google Meet enquanto o painel estiver fechado.',
       });
     }
 
@@ -74,13 +76,15 @@ async function start(windowId, consentConfirmed, confirmedMeeting, opportunityId
     }
 
     let streamId;
-    try {
-      streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: meeting.tabId });
-    } catch {
-      throw new Error('Clique no ícone da Vendrix na barra do Chrome com a reunião aberta e tente novamente.');
+    if (captureMode === 'browser') {
+      try {
+        streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: meeting.tabId });
+      } catch {
+        throw new Error('Clique no ícone da Vendrix na barra do Chrome com a reunião aberta e tente novamente.');
+      }
     }
     if (request.cancelled) throw new Error('A aba de reunião mudou.');
-    return await chrome.runtime.sendMessage({ target: 'offscreen', type: 'start', ...meeting, streamId, opportunityId });
+    return await chrome.runtime.sendMessage({ target: 'offscreen', type: 'start', ...meeting, streamId, opportunityId, captureMode });
   } finally {
     starting = null;
   }
@@ -99,7 +103,9 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.url === offscreenUrl && message.target === 'views' && message.type === 'state') {
-    const active = ['starting', 'recording'].includes(message.state.phase);
+    const { phase, captureMode, botState } = message.state;
+    const active = captureMode === 'attendee' ? phase === 'recording' && botState === 'joined_recording'
+      : ['starting', 'recording'].includes(phase);
     chrome.action.setBadgeText({ text: active ? 'REC' : '' }).catch(() => {});
     if (active) chrome.action.setBadgeBackgroundColor({ color: '#9C303D' }).catch(() => {});
     return;
@@ -114,7 +120,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         await openDetachedPanel(message.windowId);
         return {};
       case 'snapshot': return requestOffscreen('snapshot');
-      case 'start': return start(message.windowId, message.consentConfirmed, message.meeting, message.opportunityId);
+      case 'start': return start(message.windowId, message.consentConfirmed, message.meeting, message.opportunityId, message.captureMode);
       case 'stop': return requestOffscreen('stop');
       default: throw new Error('Comando desconhecido.');
     }

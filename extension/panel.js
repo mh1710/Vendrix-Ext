@@ -1,10 +1,11 @@
-import { speakerLabel } from './protocol.js';
+import { speakerLabel, TRANSCRIPT_HISTORY_LIMIT } from './protocol.js';
 import { bindMemoryPanel } from './memory-panel.js';
 import { bindCoachingPanel } from './coaching-panel.js';
 
 const elements = Object.fromEntries([
   'phase', 'elapsed', 'mic-level', 'meet-level', 'setup', 'meet-hint', 'authorize', 'consent',
   'start', 'stop', 'notice', 'outcome', 'result', 'summary', 'transcript-hint', 'segments', 'detach', 'float', 'window-status',
+  'capture-mode', 'capture-hint', 'consent-label', 'video-info', 'audio-channels', 'audio-signals',
 ].map((id) => [id, document.getElementById(id)]));
 const sourceWindow = new URLSearchParams(location.search).get('window');
 const detached = sourceWindow !== null && /^\d+$/.test(sourceWindow);
@@ -15,6 +16,13 @@ const partialSegments = new Map();
 const phaseLabels = {
   idle: 'Aguardando reunião', starting: 'Iniciando captura', recording: 'Gravação em andamento',
   finishing: 'Processando a sessão', finished: 'Sessão salva', error: 'Captura interrompida',
+};
+const botLabels = {
+  waiting_room: 'Admita o bot no Meet',
+  joined_not_recording: 'Bot na reunião, aguardando a gravação',
+  joined_recording: 'Bot gravando a reunião',
+  joined_recording_paused: 'Gravação do bot pausada',
+  joined_recording_permission_denied: 'Permissão de gravação negada no Meet',
 };
 let state = { phase: 'idle' };
 let meeting = null;
@@ -36,24 +44,40 @@ function formatTime(milliseconds = 0) {
 
 function renderControls() {
   const locked = ['starting', 'recording', 'finishing'].includes(state.phase);
+  const usesBot = (locked ? state.captureMode : elements['capture-mode'].value) === 'attendee';
   memory.hideDuringCapture(locked);
   elements.setup.hidden = locked;
   elements.start.hidden = locked;
-  elements.start.disabled = locked || pending || !meeting || !micGranted || !elements.consent.checked;
+  elements.start.disabled = locked || pending || !meeting || (!usesBot && !micGranted) || !elements.consent.checked;
+  elements.start.textContent = usesBot ? 'Enviar bot para a reunião' : 'Iniciar gravação';
   elements.stop.hidden = !locked;
   elements.stop.disabled = state.phase === 'finishing';
-  elements.stop.textContent = state.phase === 'starting' ? 'Cancelar captura' : 'Encerrar gravação';
-  elements.authorize.hidden = micGranted;
+  elements.stop.textContent = state.phase === 'starting' ? 'Cancelar captura'
+    : usesBot && state.botState !== 'joined_recording' ? 'Retirar bot' : 'Encerrar gravação';
+  elements.authorize.hidden = usesBot || micGranted;
+  elements['audio-channels'].hidden = usesBot;
+  elements['audio-signals'].hidden = state.captureMode === 'attendee';
+  elements['video-info'].textContent = usesBot ? 'O Attendee grava áudio e vídeo da reunião em um MP4.'
+    : 'A gravação inclui o vídeo exibido na aba do Meet.';
+  elements['capture-hint'].textContent = usesBot
+    ? 'Admita o bot na reunião. A transcrição usa as legendas do Meet em português do Brasil.'
+    : 'O mudo do Meet não desliga o microfone da Vendrix.';
+  elements['consent-label'].textContent = usesBot
+    ? 'Todos concordaram com a gravação e o processamento do áudio e do vídeo pelo Attendee e pela Vendrix.'
+    : 'Todos concordaram com a gravação e o processamento do áudio e do vídeo da reunião.';
   elements['meet-hint'].textContent = meeting
     ? 'Use a Vendrix depois de entrar na reunião.'
     : 'Abra uma aba de reunião do Google Meet.';
 }
 
 function renderState() {
-  if (elements.phase.dataset.phase !== state.phase) {
-    elements.phase.dataset.phase = state.phase;
-    elements.phase.textContent = phaseLabels[state.phase];
-  }
+  const usesBot = state.captureMode === 'attendee';
+  const recordingBot = usesBot && state.phase === 'recording';
+  elements.phase.dataset.phase = recordingBot && state.botState !== 'joined_recording' ? 'starting' : state.phase;
+  const phase = recordingBot ? botLabels[state.botState] ?? 'Bot solicitando entrada'
+    : usesBot && state.phase === 'finished' && state.result?.status === 'interrupted' ? 'Sessão processada com pendências'
+    : phaseLabels[state.phase];
+  if (elements.phase.textContent !== phase) elements.phase.textContent = phase;
   elements.elapsed.textContent = formatTime(state.durationMs);
   elements['mic-level'].value = state.peaks?.[0] ?? 0;
   elements['meet-level'].value = state.peaks?.[1] ?? 0;
@@ -67,14 +91,16 @@ function renderState() {
   memory.review(result, finalSegments);
   elements.outcome.hidden = !result;
   if (result) {
-    const status = result.status === 'completed' ? 'Áudio salvo' : 'Áudio parcial salvo';
-    const transcript = result.transcription === 'disabled'
-      ? 'transcrição desativada'
-      : `${result.segmentCount} ${result.segmentCount === 1 ? 'trecho' : 'trechos'}${result.transcription === 'partial' ? ' (transcrição parcial)' : ''}`;
+    const status = usesBot ? '' : result.status === 'completed' ? 'Áudio salvo' : 'Áudio parcial salvo';
+    const transcript = { disabled: 'transcrição desativada', missing: 'transcrição indisponível' }[result.transcription]
+      ?? `${result.segmentCount} ${result.segmentCount === 1 ? 'trecho' : 'trechos'}${result.transcription === 'partial' ? ' (transcrição parcial)' : ''}`;
     const summaryStatus = {
       failed: 'resumo indisponível', disabled: 'resumo desativado', 'no-transcript': 'resumo sem dados',
     }[result.summaryStatus];
-    const videoStatus = { complete: 'vídeo salvo', partial: 'vídeo parcial salvo', missing: 'vídeo indisponível' }[result.videoStatus];
+    const videoLabels = usesBot
+      ? { complete: 'MP4 salvo', partial: 'MP4 parcial salvo', missing: 'MP4 indisponível' }
+      : { complete: 'vídeo salvo', partial: 'vídeo parcial salvo', missing: 'vídeo indisponível' };
+    const videoStatus = videoLabels[result.videoStatus];
     elements.result.textContent = [status, videoStatus, transcript, summaryStatus, `Sessão ${result.sessionId}`].filter(Boolean).join(' · ');
     elements.summary.hidden = !result.summary;
     elements.summary.textContent = result.summary ?? '';
@@ -99,7 +125,7 @@ function renderSegments() {
     header.className = 'line-header';
     const speaker = document.createElement('span');
     speaker.className = 'speaker';
-    speaker.textContent = speakerLabel(segment.speakerId);
+    speaker.textContent = speakerLabel(segment.speakerId, segment.speakerName);
     const time = document.createElement('span');
     time.className = 'timestamp';
     time.textContent = formatTime(segment.startMs);
@@ -135,7 +161,7 @@ function addSegment(segment) {
   if (segment.final) {
     partialSegments.delete(segment.track);
     finalSegments.set(segment.id, segment);
-    if (finalSegments.size > 100) finalSegments.delete(finalSegments.keys().next().value);
+    if (finalSegments.size > TRANSCRIPT_HISTORY_LIMIT) finalSegments.delete(finalSegments.keys().next().value);
   } else {
     partialSegments.set(segment.track, segment);
   }
@@ -215,6 +241,10 @@ chrome.runtime.onMessage.addListener((message, sender) => {
 });
 
 elements.consent.addEventListener('change', renderControls);
+elements['capture-mode'].addEventListener('change', () => {
+  elements.consent.checked = false;
+  renderControls();
+});
 elements.start.addEventListener('click', async () => {
   if (memory.busy) {
     formError = 'Aguarde a memória comercial carregar ou terminar de salvar.';
@@ -227,6 +257,7 @@ elements.start.addEventListener('click', async () => {
   try {
     const response = await request('start', {
       consentConfirmed: elements.consent.checked, meeting, opportunityId: memory.opportunityId,
+      captureMode: elements['capture-mode'].value,
     });
     if (response.error) formError = response.error;
   } catch {
@@ -262,9 +293,20 @@ refreshMeeting();
 
 try {
   const snapshot = await request('snapshot');
-  if (snapshot.state && state.phase === 'idle') {
-    applyState(snapshot.state);
-    snapshot.segments.forEach(addSegment);
+  const initializing = state.phase === 'idle';
+  if (snapshot.state && initializing) applyState(snapshot.state);
+  if (state.sessionId && state.sessionId === snapshot.state?.sessionId) {
+    const merged = new Map();
+    for (const segment of snapshot.segments) {
+      if (segment.final) merged.set(segment.id, segment);
+      else if (initializing && state.phase === 'recording' && !partialSegments.has(segment.track)) {
+        partialSegments.set(segment.track, segment);
+      }
+    }
+    for (const [id, segment] of finalSegments) merged.set(id, segment);
+    const recent = [...merged.values()].sort((a, b) => a.startMs - b.startMs).slice(-TRANSCRIPT_HISTORY_LIMIT);
+    finalSegments.clear();
+    for (const segment of recent) finalSegments.set(segment.id, segment);
     renderSegments();
   }
 } catch {

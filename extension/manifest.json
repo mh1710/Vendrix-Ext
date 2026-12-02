@@ -3,7 +3,7 @@
   "name": "Vendrix para Google Meet",
   "version": "0.4.0",
   "minimum_chrome_version": "116",
-  "description": "Grave áudio e vídeo da aba do Google Meet na Vendrix e acompanhe a transcrição no painel lateral.",
+  "description": "Grave reuniões do Google Meet e acompanhe a transcrição no painel lateral da Vendrix.",
   "permissions": ["activeTab", "tabCapture", "offscreen", "sidePanel"],
   "host_permissions": ["https://meet.google.com/*"],
   "background": { "service_worker": "worker.js", "type": "module" },

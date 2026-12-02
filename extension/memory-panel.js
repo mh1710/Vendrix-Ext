@@ -187,7 +187,7 @@ export function bindMemoryPanel(formatTime) {
       reviewCount = segments.size;
       const list = [...segments.values()].sort((left, right) => left.startMs - right.startMs);
       elements['note-segment'].replaceChildren(option('', 'Selecione uma fala…'), ...list.map((segment) => {
-        const label = `${formatTime(segment.startMs)} · ${speakerLabel(segment.speakerId)} · ${segment.text.slice(0, 100)}`;
+        const label = `${formatTime(segment.startMs)} · ${speakerLabel(segment.speakerId, segment.speakerName)} · ${segment.text.slice(0, 100)}`;
         return option(segment.id, label);
       }));
     },
