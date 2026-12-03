@@ -235,16 +235,34 @@ test('preserves audio received before a disconnect and marks the recording inter
   const { recordingsDir, server, url } = await setup(t);
   const { socket } = await connect(url);
   const { sessionId } = await start(socket);
+  const close = WebSocket.prototype.close;
+  let shutdown;
+  // Start shutdown after the server receives the close frame, before its close event.
+  t.mock.method(WebSocket.prototype, 'close', function (...args) {
+    close.apply(this, args);
+    if (this !== socket) shutdown ??= server.close();
+  });
   socket.send(block(0));
   socket.close();
   await once(socket, 'close');
-  await server.close();
+  assert.ok(shutdown);
+  await shutdown;
   const directory = join(recordingsDir, sessionId);
   const metadata = JSON.parse(await readFile(join(directory, 'metadata.json'), 'utf8'));
   assert.equal(metadata.status, 'interrupted');
   assert.equal(metadata.reason, 'connection-lost');
   assert.equal(metadata.durationMs, 100);
   assert.equal((await readFile(join(directory, 'audio.wav'))).readUInt32LE(40), 6400);
+});
+
+test('reports server shutdown when the recording connection is still open', async (t) => {
+  const { server, url } = await setup(t);
+  const { socket } = await connect(url);
+  await start(socket);
+
+  const [{ result }] = await Promise.all([waitFor(socket, 'session.finished'), server.close()]);
+  assert.equal(result.status, 'interrupted');
+  assert.equal(result.reason, 'server-shutdown');
 });
 
 test('rejects a missing recording confirmation before creating artifacts', async (t) => {

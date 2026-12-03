@@ -350,7 +350,8 @@ function serveSession(socket, config, release) {
   socket.on('error', () => scheduleEnd('connection-lost'));
   socket.on('close', () => scheduleEnd('connection-lost'));
   return () => {
-    scheduleEnd('server-shutdown');
+    // The client can start closing the socket before the server receives its close event.
+    scheduleEnd(socket.readyState === WebSocket.OPEN ? 'server-shutdown' : 'connection-lost');
     return queue;
   };
 }
