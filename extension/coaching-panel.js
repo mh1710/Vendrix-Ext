@@ -1,12 +1,14 @@
 const labels = { concern: 'Preocupação', positive: 'Posição favorável', neutral: 'Fala factual', unclear: 'Tom ambíguo' };
+const feedbackLabels = { correction: 'Correção', affirmation: 'Afirmação' };
 const seconds = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 });
 
 export function bindCoachingPanel(formatTime) {
   const elements = Object.fromEntries([
-    'coaching', 'coaching-opportunity', 'coaching-status', 'suggestion', 'suggestion-text', 'suggestion-evidence',
+    'coaching', 'coaching-opportunity', 'coaching-status', 'suggestion', 'suggestion-kind', 'suggestion-target', 'suggestion-text', 'suggestion-evidence',
     'dismiss-suggestion', 'sentiment', 'sentiment-label', 'sentiment-evidence', 'pause-signal', 'overlap-signal', 'pace-signal',
   ].map((id) => [id, document.getElementById(id)]));
-  let previousAnalysis;
+  let previousSuggestion;
+  let previousSentiment;
   let previousSession;
 
   function write(id, text) {
@@ -24,33 +26,42 @@ export function bindCoachingPanel(formatTime) {
     const title = state.opportunity?.name ?? '';
     elements['coaching-opportunity'].hidden = !title;
     write('coaching-opportunity', title);
-    const status = state.coachingWarning ?? (state.coachingProvider
-      ? `${state.coachingProvider} · ${state.phase === 'recording' ? 'análise durante a reunião' : 'análise da sessão'}`
-      : 'Para receber sugestões, configure transcrição e IA no servidor.');
-    write('coaching-status', status);
+    const sources = [state.coachingLocal && 'Orientação imediata', state.coachingProvider].filter(Boolean);
+    const setup = state.captureMode === 'attendee'
+      ? 'Selecione os vendedores nos papéis da reunião para receber orientação.'
+      : 'Configure a transcrição no servidor para receber orientação.';
+    write('coaching-status', state.coachingWarning ?? (sources.join(' · ') || setup));
 
     const { pauseMs, overlap, paceWpm } = state.signals ?? {};
     write('pause-signal', pauseMs ? `${seconds.format(pauseMs / 1000)} s` : '—');
     write('overlap-signal', overlap ? `${seconds.format(overlap.durationMs / 1000)} s` : '—');
     write('pace-signal', paceWpm ? `${paceWpm} palavras/min` : '—');
 
-    if (previousSession === state.sessionId && previousAnalysis === state.analysis?.id) return;
+    const { suggestion, sentiment } = state;
+    const newSession = previousSession !== state.sessionId;
     previousSession = state.sessionId;
-    previousAnalysis = state.analysis?.id;
-    const { suggestion, sentiment } = state.analysis ?? {};
-    elements.suggestion.hidden = !suggestion;
-    elements.sentiment.hidden = !sentiment;
-    if (suggestion) {
-      write('suggestion-text', suggestion.text);
-      elements['suggestion-evidence'].replaceChildren(...suggestion.evidence.map((source) => {
-        const item = document.createElement('li');
-        item.textContent = citation(source);
-        return item;
-      }));
+    if (newSession || previousSuggestion !== suggestion?.id) {
+      previousSuggestion = suggestion?.id;
+      elements.suggestion.hidden = !suggestion;
+      if (suggestion) {
+        write('suggestion-kind', feedbackLabels[suggestion.kind] ?? feedbackLabels.correction);
+        elements['suggestion-target'].hidden = !suggestion.target;
+        write('suggestion-target', suggestion.target ? `Para ${suggestion.target.label}` : '');
+        write('suggestion-text', suggestion.text);
+        elements['suggestion-evidence'].replaceChildren(...suggestion.evidence.map((source) => {
+          const item = elements.suggestion.ownerDocument.createElement('li');
+          item.textContent = citation(source);
+          return item;
+        }));
+      }
     }
-    if (sentiment) {
-      write('sentiment-label', labels[sentiment.label]);
-      write('sentiment-evidence', citation(sentiment.evidence));
+    if (newSession || previousSentiment !== sentiment?.id) {
+      previousSentiment = sentiment?.id;
+      elements.sentiment.hidden = !sentiment;
+      if (sentiment) {
+        write('sentiment-label', labels[sentiment.label]);
+        write('sentiment-evidence', citation(sentiment.evidence));
+      }
     }
   };
 }

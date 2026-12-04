@@ -31,6 +31,27 @@ p, h1, h2, h3, dl, dd { margin: 0; }
 .note { color: var(--muted); font-size: 12px; }
 main { margin-inline: auto; max-width: 560px; padding: 16px; display: grid; gap: 22px; }
 
+.home { padding-block: 12px; }
+.home-heading { margin-bottom: 22px; }
+.home h1 { max-width: 14ch; font-size: clamp(26px, 8vw, 36px); }
+.home-heading .note { margin-top: 8px; }
+.mode-choices { border-block: 1px solid var(--outline); }
+.mode-choice {
+  position: relative; display: grid; gap: 4px; padding: 14px 34px 14px 0; border-radius: 0;
+  background: transparent; color: var(--text); text-align: left; font-weight: 400;
+}
+.mode-choice + .mode-choice { border-top-color: var(--outline); }
+.mode-choice strong { font-size: 15px; line-height: 1.35; }
+.mode-choice span { color: var(--muted); font-size: 12px; }
+.mode-choice::after {
+  content: ''; position: absolute; right: 12px; top: 50%; width: 8px; height: 8px;
+  border-top: 1.5px solid var(--accent); border-right: 1.5px solid var(--accent);
+  transform: translateY(-50%) rotate(45deg);
+}
+.mode-choice:hover { background: var(--surface); }
+.mode-choice[data-session-mode='analysis'] strong { color: var(--accent); }
+.home-back { margin-bottom: 12px; }
+
 .capture {
   padding: 15px;
   border: 1px solid var(--outline);
@@ -94,6 +115,22 @@ summary { cursor: pointer; color: var(--text); font-weight: 650; }
   background: var(--surface); color: var(--text); font: inherit;
 }
 .panel-fields textarea { resize: vertical; }
+.participant-hint { margin-top: 6px; }
+.participant-list {
+  list-style: none; padding: 0 4px; margin: 9px -4px;
+  max-height: min(36vh, 260px); overflow-y: auto; overscroll-behavior-y: contain;
+}
+.participant-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 9.5rem);
+  align-items: center; gap: 8px; padding-block: 8px; border-top: 1px solid var(--outline);
+}
+.participant-row label { overflow-wrap: anywhere; }
+.participant-row select {
+  width: 100%; min-width: 0; padding: 5px 6px; border: 1px solid var(--outline);
+  border-radius: 5px; background: var(--surface); color: var(--text); font: inherit; font-size: 12px;
+}
+.participant-row select:disabled { color: var(--muted); }
+#participant-status:empty { display: none; }
 .memory-notes { margin: 5px 0 0; padding-left: 16px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .memory-notes li + li { margin-top: 5px; }
 .playbook, .review-note, .sentiment { margin-top: 10px; }

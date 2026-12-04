@@ -7,7 +7,7 @@ const MAX_UPTIME_MS = 2 * 60 * 60 * 1000;
 const UPDATED_AFTER_OVERLAP_MS = 15_000;
 
 export function createAttendeeMeeting({
-  client, meetingPath, sessionId, archive, onState, onProgress, onSegment, onWarning, onEnd,
+  client, meetingPath, sessionId, archive, transcriptionEnabled = true, onState, onProgress, onSegment, onWarning, onEnd,
 }) {
   const controller = new AbortController();
   const segments = new Map();
@@ -57,46 +57,64 @@ export function createAttendeeMeeting({
     const { signal } = controller;
     let statusFailures = 0;
     let transcriptDelayed = false;
-    while (!signal.aborted) {
-      if (STOPPING.has(bot.state) || TERMINAL.has(bot.state)) {
-        onEnd('attendee-ended');
-        return;
+    let pendingTranscript;
+    let warning = null;
+
+    function updateWarning() {
+      const message = statusFailures ? 'A Vendrix está tentando restabelecer o contato com o Attendee.'
+        : transcriptDelayed ? 'A transcrição do Attendee está atrasada. O bot continua na reunião.' : null;
+      if (message !== warning) {
+        warning = message;
+        onWarning(message);
       }
-      if (Date.now() - createdAtMs >= MAX_UPTIME_MS) {
-        onEnd('duration-limit');
-        return;
-      }
-      if (bot.state === 'joined_recording') {
-        const requestedAt = Date.now();
-        try {
-          const rows = await client.transcript(bot.id, { since: transcriptSince, signal });
-          if (signal.aborted) return;
-          publishTranscript(rows);
-          transcriptSince = new Date(requestedAt - UPDATED_AFTER_OVERLAP_MS).toISOString();
-          if (transcriptDelayed) onWarning(null);
-          transcriptDelayed = false;
-        } catch {
-          if (signal.aborted) return;
-          if (!transcriptDelayed) onWarning('A transcrição do Attendee está atrasada. O bot continua na reunião.');
-          transcriptDelayed = true;
-        }
-      }
-      onProgress(durationMs());
+    }
+
+    async function refreshTranscript() {
+      const requestedAt = Date.now();
       try {
-        await delay(client.pollMs * (statusFailures + 1), undefined, { signal });
-        const next = await client.status(bot.id, signal);
+        const rows = await client.transcript(bot.id, { since: transcriptSince, signal });
         if (signal.aborted) return;
-        updateBot(next);
-        if (statusFailures && !transcriptDelayed) onWarning(null);
-        statusFailures = 0;
-      } catch (error) {
+        publishTranscript(rows);
+        transcriptSince = new Date(requestedAt - UPDATED_AFTER_OVERLAP_MS).toISOString();
+        transcriptDelayed = false;
+      } catch {
         if (signal.aborted) return;
-        if (!error.retryable || ++statusFailures >= 4) {
-          onEnd('attendee-unavailable', 'A Vendrix perdeu contato com o Attendee e vai tentar retirar o bot.');
+        transcriptDelayed = true;
+      }
+      updateWarning();
+    }
+
+    try {
+      while (!signal.aborted) {
+        if (STOPPING.has(bot.state) || TERMINAL.has(bot.state)) {
+          onEnd('attendee-ended');
           return;
         }
-        onWarning('A Vendrix está tentando restabelecer o contato com o Attendee.');
+        if (Date.now() - createdAtMs >= MAX_UPTIME_MS) {
+          onEnd('duration-limit');
+          return;
+        }
+        if (transcriptionEnabled && bot.state === 'joined_recording' && !pendingTranscript) {
+          pendingTranscript = refreshTranscript().finally(() => { pendingTranscript = undefined; });
+        }
+        onProgress(durationMs());
+        try {
+          await delay(client.pollMs * (statusFailures + 1), undefined, { signal });
+          const next = await client.status(bot.id, signal);
+          if (signal.aborted) return;
+          updateBot(next);
+          statusFailures = 0;
+        } catch (error) {
+          if (signal.aborted) return;
+          if (!error.retryable || ++statusFailures >= 4) {
+            onEnd('attendee-unavailable', 'A Vendrix perdeu contato com o Attendee e vai tentar retirar o bot.');
+            return;
+          }
+        }
+        updateWarning();
       }
+    } finally {
+      await pendingTranscript;
     }
   }
 
@@ -137,29 +155,31 @@ export function createAttendeeMeeting({
     }
     let videoBytes = 0;
     if (bot && bot.state !== 'data_deleted') {
-      const [transcript, recording] = await Promise.allSettled([
-        client.transcript(bot.id), client.recording(bot.id),
-      ]);
-      if (recording.status === 'fulfilled') {
-        const timestamp = recording.value?.start_timestamp_ms;
-        if (Number.isSafeInteger(timestamp) && timestamp > 0) recordingStartMs = timestamp;
-      }
-      if (transcript.status === 'fulfilled') publishTranscript(transcript.value);
-      if (transcript.status === 'rejected' || bot.transcription_state === 'failed' || bot.state !== 'ended') {
-        failures.transcript = 'A transcrição final do Attendee está incompleta ou indisponível.';
-      }
-      if (recording.status === 'fulfilled') {
+      const transcript = transcriptionEnabled ? client.transcript(bot.id).catch(() => null) : null;
+      const recording = client.recording(bot.id).catch(() => null);
+      const download = recording.then(async (artifact) => {
+        if (!artifact) return 0;
         try {
-          videoBytes = await client.downloadRecording(recording.value?.url, archive.directory);
+          return await client.downloadRecording(artifact.url, archive.directory);
         } catch {
           failures.video = 'O servidor não conseguiu baixar o MP4 do Attendee.';
+          return 0;
         }
+      });
+      const [rows, artifact] = await Promise.all([transcript, recording]);
+      const timestamp = artifact?.start_timestamp_ms;
+      if (Number.isSafeInteger(timestamp) && timestamp > 0) recordingStartMs = timestamp;
+      if (rows) publishTranscript(rows);
+      if (transcriptionEnabled && (!rows || bot.transcription_state === 'failed' || bot.state !== 'ended')) {
+        failures.transcript = 'A transcrição final do Attendee está incompleta ou indisponível.';
       }
+      videoBytes = await download;
       if (!videoBytes) failures.video ??= 'O Attendee não disponibilizou um MP4 para esta sessão.';
     }
     recordingStopMs ??= stopRequestedAt;
     const entries = [...segments.values()];
-    const transcription = !entries.length ? 'missing' : failures.transcript ? 'partial' : 'complete';
+    const transcription = !transcriptionEnabled ? 'disabled'
+      : !entries.length ? 'missing' : failures.transcript ? 'partial' : 'complete';
     return {
       segments: entries,
       bot: bot ? { id: bot.id, state: bot.state } : null,
@@ -170,7 +190,7 @@ export function createAttendeeMeeting({
 
   return {
     async open() {
-      const details = await client.create(meetingPath, sessionId);
+      const details = await client.create(meetingPath, sessionId, { transcriptionEnabled });
       // O estado inicial é entregue junto da confirmação da sessão.
       bot = details;
       updateBot(details);

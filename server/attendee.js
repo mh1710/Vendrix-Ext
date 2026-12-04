@@ -69,12 +69,14 @@ export function createAttendeeClient({
 
   return {
     pollMs, finalizeMs,
-    async create(path, sessionId) {
+    async create(path, sessionId, { transcriptionEnabled = true } = {}) {
       const body = {
         meeting_url: `https://meet.google.com${path}`,
         bot_name: botName,
         deduplication_key: sessionId,
-        transcription_settings: { meeting_closed_captions: { google_meet_language: 'pt-BR' } },
+        transcription_settings: transcriptionEnabled
+          ? { meeting_closed_captions: { google_meet_language: 'pt-BR' } }
+          : { enabled: false },
         recording_settings: { format: 'mp4', view: 'gallery_view', resolution: '720p' },
         automatic_leave_settings: { waiting_room_timeout_seconds: 120, max_uptime_seconds: 7_200 },
       };

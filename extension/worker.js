@@ -1,8 +1,9 @@
-import { MEET_ROOM_PATH } from './protocol.js';
+import { MEET_ROOM_PATH, SESSION_MODES } from './protocol.js';
 
 const offscreenUrl = chrome.runtime.getURL('offscreen.html');
 const panelUrl = chrome.runtime.getURL('panel.html');
 let starting;
+let badgeActive;
 
 chrome.action.onClicked.addListener((tab) => {
   chrome.sidePanel.open({ windowId: tab.windowId }).catch(console.error);
@@ -44,9 +45,10 @@ async function requestOffscreen(type, fields = {}) {
   return chrome.runtime.sendMessage({ target: 'offscreen', type, ...fields });
 }
 
-async function start(windowId, consentConfirmed, confirmedMeeting, opportunityId, captureMode = 'browser') {
+async function start({ windowId, consentConfirmed, meeting: confirmedMeeting, opportunityId, captureMode = 'browser', sessionMode }) {
   if (consentConfirmed !== true) throw new Error('Confirme que todos concordaram com a gravação.');
   if (!['browser', 'attendee'].includes(captureMode)) throw new Error('Escolha uma origem de captura.');
+  if (sessionMode !== undefined && !SESSION_MODES.includes(sessionMode)) throw new Error('Selecione um modo da Vendrix.');
   if (starting) throw new Error('A Vendrix já está iniciando uma sessão.');
   const request = { meeting: null, cancelled: false };
   starting = request;
@@ -84,7 +86,7 @@ async function start(windowId, consentConfirmed, confirmedMeeting, opportunityId
       }
     }
     if (request.cancelled) throw new Error('A aba de reunião mudou.');
-    return await chrome.runtime.sendMessage({ target: 'offscreen', type: 'start', ...meeting, streamId, opportunityId, captureMode });
+    return await chrome.runtime.sendMessage({ target: 'offscreen', type: 'start', ...meeting, streamId, opportunityId, captureMode, sessionMode });
   } finally {
     starting = null;
   }
@@ -106,8 +108,11 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     const { phase, captureMode, botState } = message.state;
     const active = captureMode === 'attendee' ? phase === 'recording' && botState === 'joined_recording'
       : ['starting', 'recording'].includes(phase);
-    chrome.action.setBadgeText({ text: active ? 'REC' : '' }).catch(() => {});
-    if (active) chrome.action.setBadgeBackgroundColor({ color: '#9C303D' }).catch(() => {});
+    if (active === badgeActive) return;
+    badgeActive = active;
+    const text = chrome.action.setBadgeText({ text: active ? 'REC' : '' });
+    const color = active ? chrome.action.setBadgeBackgroundColor({ color: '#9C303D' }) : undefined;
+    Promise.all([text, color]).catch(() => { badgeActive = undefined; });
     return;
   }
   if (sender.url?.split('?')[0] !== panelUrl || message.target !== 'worker') return;
@@ -120,7 +125,9 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         await openDetachedPanel(message.windowId);
         return {};
       case 'snapshot': return requestOffscreen('snapshot');
-      case 'start': return start(message.windowId, message.consentConfirmed, message.meeting, message.opportunityId, message.captureMode);
+      case 'start': return start(message);
+      case 'participant.role':
+        return requestOffscreen('participant.role', { sessionId: message.sessionId, speakerId: message.speakerId, role: message.role });
       case 'stop': return requestOffscreen('stop');
       default: throw new Error('Comando desconhecido.');
     }

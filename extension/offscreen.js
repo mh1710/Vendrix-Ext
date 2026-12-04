@@ -1,7 +1,6 @@
-import { AUDIO_PACKET, MAX_VIDEO_CHUNK_BYTES, PROTOCOL_VERSION, SAMPLE_RATE, STREAM_URL, TRANSCRIPT_HISTORY_LIMIT, VIDEO_PACKET } from './protocol.js';
+import { MAX_VIDEO_CHUNK_BYTES, PARTICIPANT_ROLES, PROTOCOL_VERSION, SAMPLE_RATE, STREAM_URL, TRANSCRIPT_HISTORY_LIMIT, VIDEO_PACKET } from './protocol.js';
 
 const BUFFER_LIMIT = 2 * 1024 * 1024;
-const AUDIO_TAG = Uint8Array.of(AUDIO_PACKET);
 const VIDEO_TAG = Uint8Array.of(VIDEO_PACKET);
 const BOT_FINAL_STATES = new Set(['leaving', 'post_processing', 'ended', 'fatal_error', 'data_deleted']);
 let current;
@@ -116,6 +115,15 @@ function handleServer(session, event) {
     case 'session.progress':
       update({ durationMs: event.durationMs, signals: event.signals });
       break;
+    case 'session.participants':
+      update({
+        participants: event.participants, participantWarning: null,
+        ...(event.rolesChanged ? { suggestion: null, sentiment: null } : {}),
+      });
+      break;
+    case 'session.participantError':
+      update({ participantWarning: event.message });
+      break;
     case 'session.finalizing':
       update({ phase: 'finishing' });
       waitForFinish(session);
@@ -128,9 +136,15 @@ function handleServer(session, event) {
         update({ botState: event.state });
       }
       break;
-    case 'coaching.analysis':
-      update({ analysis: event.analysis, coachingWarning: null });
+    case 'coaching.analysis': {
+      const { id, suggestion, sentiment, source } = event.analysis;
+      const fields = {};
+      if (suggestion) fields.suggestion = { ...suggestion, id };
+      if (sentiment) fields.sentiment = { ...sentiment, id };
+      if (source !== 'local') fields.coachingWarning = null;
+      update(fields);
       break;
+    }
     case 'coaching.warning':
       update({ coachingWarning: event.message });
       break;
@@ -166,6 +180,7 @@ function prepareSocket(session) {
     socket.addEventListener('open', () => {
       const message = {
         type: 'session.start', version: PROTOCOL_VERSION, consentConfirmed: true, opportunityId: session.opportunityId,
+        sessionMode: session.sessionMode,
       };
       if (session.captureMode === 'attendee') Object.assign(message, { captureMode: 'attendee', meetingPath: session.path });
       socket.send(JSON.stringify(message));
@@ -211,12 +226,13 @@ function sendAudio(session, { data }) {
     finishIfFlushed(session);
     return;
   }
-  if (session.audioFlushed || !canSend(session, data.block.byteLength + 1)) return;
-  session.socket.send(new Blob([AUDIO_TAG, data.block]));
+  if (session.audioFlushed || !canSend(session, data.block.byteLength)) return;
+  session.socket.send(data.block);
   const now = performance.now();
   if (state.phase === 'recording' && now - session.lastMeterUpdate >= 200) {
     session.lastMeterUpdate = now;
-    update({ peaks: data.peaks });
+    state = { ...state, peaks: data.peaks };
+    publish('levels', { peaks: state.peaks });
   }
 }
 
@@ -245,14 +261,14 @@ function prepareVideo(session, meet) {
   return recorder;
 }
 
-async function start({ tabId, path, streamId, opportunityId, captureMode = 'browser' }) {
+async function start({ tabId, path, streamId, opportunityId, captureMode = 'browser', sessionMode }) {
   if (current) throw new Error('Já existe uma captura ativa.');
-  const session = { tabId, path, opportunityId, captureMode, streams: [], contexts: [], lastMeterUpdate: 0 };
+  const session = { tabId, path, opportunityId, captureMode, sessionMode, streams: [], contexts: [], lastMeterUpdate: 0 };
   current = session;
   segments.clear();
   partials.clear();
   state = { phase: 'idle' };
-  update({ phase: 'starting', captureMode });
+  update({ phase: 'starting', captureMode, sessionMode });
   if (captureMode === 'attendee') {
     session.startTimer = setTimeout(() => fail(session, 'O servidor demorou para responder ao pedido de entrada do bot.'), 25_000);
     try {
@@ -261,7 +277,8 @@ async function start({ tabId, path, streamId, opportunityId, captureMode = 'brow
       clearTimeout(session.startTimer);
       update({
         phase: 'recording', sessionId: ready.sessionId, botState: ready.botState, transcription: ready.transcription,
-        opportunity: ready.opportunity, coachingProvider: ready.coachingProvider,
+        sessionMode: ready.sessionMode ?? sessionMode, participants: ready.participants,
+        opportunity: ready.opportunity, coachingLocal: ready.coachingLocal, coachingProvider: ready.coachingProvider,
       });
     } catch (error) {
       fail(session, error.message);
@@ -317,7 +334,8 @@ async function start({ tabId, path, streamId, opportunityId, captureMode = 'brow
     clearTimeout(session.startTimer);
     update({
       phase: 'recording', sessionId: ready.sessionId, transcription: ready.transcription,
-      opportunity: ready.opportunity, coachingProvider: ready.coachingProvider,
+      sessionMode: ready.sessionMode ?? sessionMode, participants: ready.participants,
+      opportunity: ready.opportunity, coachingLocal: ready.coachingLocal, coachingProvider: ready.coachingProvider,
     });
   } catch (error) {
     console.warn(`Falha na captura Vendrix (${stage}).`, error);
@@ -326,6 +344,15 @@ async function start({ tabId, path, streamId, opportunityId, captureMode = 'brow
       : `Não foi possível iniciar a captura (${stage}). Verifique as permissões do Chrome e o servidor local.`;
     fail(session, message);
   }
+}
+
+function setParticipantRole({ sessionId, speakerId, role }) {
+  if (state.sessionId !== sessionId || state.phase !== 'recording' || current?.socket?.readyState !== WebSocket.OPEN ||
+    !state.participants?.some(({ id }) => id === speakerId) || !PARTICIPANT_ROLES.includes(role)) {
+    return { error: 'O papel só pode ser alterado para um participante da sessão ativa.' };
+  }
+  current.socket.send(JSON.stringify({ type: 'session.participantRole', speakerId, role }));
+  return {};
 }
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
@@ -340,6 +367,9 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     case 'stop':
       stop(current, 'manual');
       respond({ state });
+      break;
+    case 'participant.role':
+      respond(setParticipantRole(message));
       break;
     case 'tab.changed':
       if (current?.tabId === message.tabId && current.path !== message.path) stop(current, 'tab-changed');

@@ -1,11 +1,14 @@
-import { speakerLabel, TRANSCRIPT_HISTORY_LIMIT } from './protocol.js';
+import { TRANSCRIPT_HISTORY_LIMIT } from './protocol.js';
 import { bindMemoryPanel } from './memory-panel.js';
 import { bindCoachingPanel } from './coaching-panel.js';
+import { bindTranscriptPanel } from './transcript-panel.js';
+import { bindParticipantsPanel } from './participants-panel.js';
 
 const elements = Object.fromEntries([
   'phase', 'elapsed', 'mic-level', 'meet-level', 'setup', 'meet-hint', 'authorize', 'consent',
   'start', 'stop', 'notice', 'outcome', 'result', 'summary', 'transcript-hint', 'segments', 'detach', 'float', 'window-status',
   'capture-mode', 'capture-hint', 'consent-label', 'video-info', 'audio-channels', 'audio-signals',
+  'home', 'home-title', 'home-meeting', 'home-back', 'capture', 'capture-title', 'participants', 'transcript',
 ].map((id) => [id, document.getElementById(id)]));
 const sourceWindow = new URLSearchParams(location.search).get('window');
 const detached = sourceWindow !== null && /^\d+$/.test(sourceWindow);
@@ -24,13 +27,27 @@ const botLabels = {
   joined_recording_paused: 'Gravação do bot pausada',
   joined_recording_permission_denied: 'Permissão de gravação negada no Meet',
 };
-let state = { phase: 'idle' };
+const modes = {
+  recording: { title: 'Gravação', start: 'Iniciar gravação', consent: 'com a gravação do áudio e do vídeo' },
+  transcription: { title: 'Transcrição', start: 'Iniciar transcrição', consent: 'com a gravação e a transcrição da reunião' },
+  analysis: { title: 'Análise em tempo real', start: 'Iniciar análise', consent: 'com a gravação, a transcrição e a análise da reunião' },
+};
+const activePhases = ['starting', 'recording', 'finishing'];
+const idleState = { phase: 'idle' };
+let state = idleState;
+let selectedMode = null;
 let meeting = null;
 let micGranted = false;
 let pending = false;
 let formError;
+let transcriptFrame;
 const memory = bindMemoryPanel(formatTime);
 const renderCoaching = bindCoachingPanel(formatTime);
+const renderSegments = bindTranscriptPanel(elements.segments, elements['transcript-hint'], formatTime);
+const renderParticipants = bindParticipantsPanel(async (sessionId, speakerId, role) => {
+  const response = await request('participant.role', { sessionId, speakerId, role });
+  if (response?.error) throw new Error(response.error);
+});
 
 function request(type, fields = {}) {
   return chrome.runtime.sendMessage({ target: 'worker', type, windowId, ...fields });
@@ -42,52 +59,74 @@ function formatTime(milliseconds = 0) {
   return `${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
+function visibleState() {
+  return selectedMode === (state.sessionMode ?? 'analysis') ? state : idleState;
+}
+
 function renderControls() {
-  const locked = ['starting', 'recording', 'finishing'].includes(state.phase);
+  const locked = activePhases.includes(state.phase);
+  elements.home.hidden = Boolean(selectedMode);
+  elements.capture.hidden = !selectedMode;
+  const meetingStatus = meeting ? 'Reunião do Meet detectada.' : 'Abra uma reunião do Google Meet para iniciar.';
+  if (elements['home-meeting'].textContent !== meetingStatus) elements['home-meeting'].textContent = meetingStatus;
+  const isAnalysis = selectedMode === 'analysis';
+  memory.hideDuringCapture(locked || !isAnalysis);
+  elements.transcript.hidden = !selectedMode || selectedMode === 'recording';
+  if (!selectedMode) return;
+  const mode = modes[selectedMode];
   const usesBot = (locked ? state.captureMode : elements['capture-mode'].value) === 'attendee';
-  memory.hideDuringCapture(locked);
+  if (elements['capture-title'].textContent !== mode.title) elements['capture-title'].textContent = mode.title;
+  elements['home-back'].hidden = locked;
+  elements['home-back'].disabled = pending;
   elements.setup.hidden = locked;
   elements.start.hidden = locked;
   elements.start.disabled = locked || pending || !meeting || (!usesBot && !micGranted) || !elements.consent.checked;
-  elements.start.textContent = usesBot ? 'Enviar bot para a reunião' : 'Iniciar gravação';
+  elements.start.textContent = usesBot ? 'Enviar bot para a reunião' : mode.start;
   elements.stop.hidden = !locked;
   elements.stop.disabled = state.phase === 'finishing';
   elements.stop.textContent = state.phase === 'starting' ? 'Cancelar captura'
-    : usesBot && state.botState !== 'joined_recording' ? 'Retirar bot' : 'Encerrar gravação';
+    : usesBot && state.botState !== 'joined_recording' ? 'Retirar bot' : 'Encerrar sessão';
   elements.authorize.hidden = usesBot || micGranted;
   elements['audio-channels'].hidden = usesBot;
   elements['audio-signals'].hidden = state.captureMode === 'attendee';
+  elements['video-info'].hidden = locked;
   elements['video-info'].textContent = usesBot ? 'O Attendee grava áudio e vídeo da reunião em um MP4.'
     : 'A gravação inclui o vídeo exibido na aba do Meet.';
   elements['capture-hint'].textContent = usesBot
-    ? 'Admita o bot na reunião. A transcrição usa as legendas do Meet em português do Brasil.'
+    ? (selectedMode === 'recording' ? 'Admita o bot na reunião.' : 'Admita o bot. A transcrição usa as legendas do Meet em português do Brasil.')
     : 'O mudo do Meet não desliga o microfone da Vendrix.';
-  elements['consent-label'].textContent = usesBot
-    ? 'Todos concordaram com a gravação e o processamento do áudio e do vídeo pelo Attendee e pela Vendrix.'
-    : 'Todos concordaram com a gravação e o processamento do áudio e do vídeo da reunião.';
+  elements['consent-label'].textContent = `Todos concordaram ${mode.consent} ${usesBot ? 'pelo Attendee e pela Vendrix' : 'pela Vendrix'}.`;
   elements['meet-hint'].textContent = meeting
     ? 'Use a Vendrix depois de entrar na reunião.'
     : 'Abra uma aba de reunião do Google Meet.';
 }
 
+function renderLevels([mic, meet] = [0, 0]) {
+  elements['mic-level'].value = mic;
+  elements['meet-level'].value = meet;
+}
+
 function renderState() {
-  const usesBot = state.captureMode === 'attendee';
-  const recordingBot = usesBot && state.phase === 'recording';
-  elements.phase.dataset.phase = recordingBot && state.botState !== 'joined_recording' ? 'starting' : state.phase;
-  const phase = recordingBot ? botLabels[state.botState] ?? 'Bot solicitando entrada'
-    : usesBot && state.phase === 'finished' && state.result?.status === 'interrupted' ? 'Sessão processada com pendências'
-    : phaseLabels[state.phase];
+  const view = visibleState();
+  const usesBot = view.captureMode === 'attendee';
+  const recordingBot = usesBot && view.phase === 'recording';
+  elements.phase.dataset.phase = recordingBot && view.botState !== 'joined_recording' ? 'starting' : view.phase;
+  const phase = recordingBot ? botLabels[view.botState] ?? 'Bot solicitando entrada'
+    : usesBot && view.phase === 'finished' && view.result?.status === 'interrupted' ? 'Sessão processada com pendências'
+    : phaseLabels[view.phase];
   if (elements.phase.textContent !== phase) elements.phase.textContent = phase;
-  elements.elapsed.textContent = formatTime(state.durationMs);
-  elements['mic-level'].value = state.peaks?.[0] ?? 0;
-  elements['meet-level'].value = state.peaks?.[1] ?? 0;
-  const notice = formError || state.message || state.warning;
+  elements.elapsed.textContent = formatTime(view.durationMs);
+  renderLevels(view.peaks);
+  const notice = formError || view.message || view.warning;
   elements.notice.hidden = !notice;
   if (elements.notice.textContent !== (notice ?? '')) elements.notice.textContent = notice ?? '';
   renderControls();
-  renderCoaching(state);
+  const isAnalysis = selectedMode === 'analysis';
+  renderCoaching(isAnalysis ? view : idleState);
+  elements.participants.hidden = !isAnalysis || !view.participants;
+  renderParticipants(isAnalysis ? view : idleState);
 
-  const result = state.result;
+  const result = view.result;
   memory.review(result, finalSegments);
   elements.outcome.hidden = !result;
   if (result) {
@@ -101,57 +140,43 @@ function renderState() {
       ? { complete: 'MP4 salvo', partial: 'MP4 parcial salvo', missing: 'MP4 indisponível' }
       : { complete: 'vídeo salvo', partial: 'vídeo parcial salvo', missing: 'vídeo indisponível' };
     const videoStatus = videoLabels[result.videoStatus];
-    elements.result.textContent = [status, videoStatus, transcript, summaryStatus, `Sessão ${result.sessionId}`].filter(Boolean).join(' · ');
+    elements.result.textContent = [
+      status, videoStatus, selectedMode !== 'recording' && transcript, isAnalysis && summaryStatus, `Sessão ${result.sessionId}`,
+    ].filter(Boolean).join(' · ');
     elements.summary.hidden = !result.summary;
     elements.summary.textContent = result.summary ?? '';
   }
   if (!finalSegments.size && !partialSegments.size) {
-    elements['transcript-hint'].textContent = state.transcription === 'disabled'
+    elements['transcript-hint'].textContent = view.transcription === 'disabled'
       ? 'Servidor em modo de gravação. Configure a transcrição no servidor.'
       : 'As falas aparecem aqui durante a reunião.';
   }
 }
 
-function renderSegments() {
-  const list = elements.segments;
-  const stickToBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 42;
-  const items = [...finalSegments.values(), ...partialSegments.values()].sort((a, b) => a.startMs - b.startMs);
-  const fragment = document.createDocumentFragment();
-
-  for (const segment of items) {
-    const item = document.createElement('li');
-    item.dataset.partial = String(!segment.final);
-    const header = document.createElement('div');
-    header.className = 'line-header';
-    const speaker = document.createElement('span');
-    speaker.className = 'speaker';
-    speaker.textContent = speakerLabel(segment.speakerId, segment.speakerName);
-    const time = document.createElement('span');
-    time.className = 'timestamp';
-    time.textContent = formatTime(segment.startMs);
-    header.append(speaker, time);
-    const words = document.createElement('p');
-    words.textContent = segment.text;
-    item.append(header, words);
-    fragment.append(item);
-  }
-
-  list.replaceChildren(fragment);
-  elements['transcript-hint'].hidden = items.length > 0;
-  memory.review(state.result, finalSegments);
-  if (stickToBottom) list.scrollTop = list.scrollHeight;
+function scheduleTranscriptRender() {
+  const view = elements.segments.ownerDocument.defaultView;
+  if (transcriptFrame?.view === view) return;
+  if (transcriptFrame) transcriptFrame.view.cancelAnimationFrame(transcriptFrame.id);
+  const id = view.requestAnimationFrame(() => {
+    transcriptFrame = undefined;
+    renderSegments(finalSegments, partialSegments);
+    const { result } = visibleState();
+    if (result) memory.review(result, finalSegments);
+  });
+  transcriptFrame = { view, id };
 }
 
 function applyState(next) {
+  if (activePhases.includes(next.phase)) selectedMode = next.sessionMode ?? 'analysis';
   if (next.phase === 'starting' && state.phase !== 'starting') {
     finalSegments.clear();
     partialSegments.clear();
     elements.consent.checked = false;
-    renderSegments();
+    scheduleTranscriptRender();
   }
-  if (['finished', 'error'].includes(next.phase)) {
+  if (partialSegments.size && ['finished', 'error'].includes(next.phase)) {
     partialSegments.clear();
-    renderSegments();
+    scheduleTranscriptRender();
   }
   state = next;
   renderState();
@@ -187,6 +212,20 @@ elements.detach.hidden = detached;
 elements.float.hidden = !detached || !window.documentPictureInPicture;
 elements.authorize.href = chrome.runtime.getURL('microphone.html');
 
+function chooseMode(mode) {
+  if (pending || activePhases.includes(state.phase)) return;
+  selectedMode = mode;
+  formError = null;
+  elements.consent.checked = false;
+  renderState();
+  (mode ? elements['capture-title'] : elements['home-title']).focus();
+}
+
+for (const button of elements.home.querySelectorAll('[data-session-mode]')) {
+  button.addEventListener('click', () => chooseMode(button.dataset.sessionMode));
+}
+elements['home-back'].addEventListener('click', () => chooseMode(null));
+
 elements.detach.addEventListener('click', async () => {
   elements.detach.disabled = true;
   windowStatus();
@@ -217,10 +256,12 @@ elements.float.addEventListener('click', async () => {
     stylesheet.href = chrome.runtime.getURL('panel.css');
     floating.document.head.append(stylesheet);
     floating.document.body.append(content);
+    scheduleTranscriptRender();
     elements.float.textContent = 'Voltar para esta janela';
     windowStatus('O copiloto está na janela flutuante. Mantenha esta janela aberta.');
     floating.addEventListener('pagehide', () => {
       document.body.append(content);
+      scheduleTranscriptRender();
       elements.float.textContent = 'Manter no topo';
       windowStatus();
     }, { once: true });
@@ -234,9 +275,13 @@ elements.float.addEventListener('click', async () => {
 chrome.runtime.onMessage.addListener((message, sender) => {
   if (sender.url !== offscreenUrl || message.target !== 'views') return;
   if (message.type === 'state') applyState(message.state);
+  if (message.type === 'levels' && state.phase === 'recording') {
+    state = { ...state, peaks: message.peaks };
+    renderLevels(message.peaks);
+  }
   if (message.type === 'segment') {
     addSegment(message.segment);
-    renderSegments();
+    scheduleTranscriptRender();
   }
 });
 
@@ -246,7 +291,9 @@ elements['capture-mode'].addEventListener('change', () => {
   renderControls();
 });
 elements.start.addEventListener('click', async () => {
-  if (memory.busy) {
+  if (!selectedMode) return;
+  const isAnalysis = selectedMode === 'analysis';
+  if (isAnalysis && memory.busy) {
     formError = 'Aguarde a memória comercial carregar ou terminar de salvar.';
     renderState();
     return;
@@ -256,8 +303,8 @@ elements.start.addEventListener('click', async () => {
   renderState();
   try {
     const response = await request('start', {
-      consentConfirmed: elements.consent.checked, meeting, opportunityId: memory.opportunityId,
-      captureMode: elements['capture-mode'].value,
+      consentConfirmed: elements.consent.checked, meeting, opportunityId: isAnalysis ? memory.opportunityId : undefined,
+      captureMode: elements['capture-mode'].value, sessionMode: selectedMode,
     });
     if (response.error) formError = response.error;
   } catch {
@@ -307,7 +354,7 @@ try {
     const recent = [...merged.values()].sort((a, b) => a.startMs - b.startMs).slice(-TRANSCRIPT_HISTORY_LIMIT);
     finalSegments.clear();
     for (const segment of recent) finalSegments.set(segment.id, segment);
-    renderSegments();
+    scheduleTranscriptRender();
   }
 } catch {
   formError = 'Não foi possível consultar a captura. Reabra o painel.';

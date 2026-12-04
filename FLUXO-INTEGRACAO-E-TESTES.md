@@ -42,7 +42,7 @@ O servidor deve devolver `{"status":"ok"}`. Ao testar a memória na próxima eta
 
 ## 4. Cadastre o playbook e a oportunidade antes da reunião
 
-No Chrome, fixe a Vendrix na barra de extensões, abra o painel pelo ícone e expanda **Memória comercial**.
+No Chrome, fixe a Vendrix na barra de extensões, abra o painel pelo ícone, escolha **Análise em tempo real** na home e expanda **Memória comercial**.
 
 1. Abra **Playbook de vendas**. Cole regras que valem para várias oportunidades, como escopo da oferta, perguntas de diagnóstico, objeções frequentes e formas de propor o próximo passo. Organize cada assunto em um parágrafo curto com palavras usadas nas reuniões. Clique em **Salvar playbook** e aguarde **Playbook salvo.**
 2. Em **Oportunidade da reunião**, escolha **Nova oportunidade…**. Preencha **Nome da oportunidade** e **Contexto, objeções e compromissos**. Registre o objetivo da reunião, fatos confirmados, pendências, prazos e próximos passos já combinados.
@@ -76,12 +76,12 @@ O playbook é compartilhado entre as oportunidades desta instalação e aceita a
 
 ## 5. Valide primeiro a captura pela aba
 
-1. Entre em uma reunião de teste com outra pessoa. Com a aba dessa reunião ativa, clique no ícone da Vendrix e selecione **Aba do Chrome**.
+1. Entre em uma reunião de teste com outra pessoa. Com a aba dessa reunião ativa, clique no ícone da Vendrix. Na home, escolha **Gravação** e selecione **Aba do Chrome**.
 2. Se o painel mostrar **Autorizar microfone**, clique no link. Na guia que abrir, clique em **Permitir acesso** e autorize o Chrome. Volte à reunião, confirme a concordância dos participantes no painel e clique em **Iniciar gravação**.
 3. Alterne uma fala sua com uma do convidado. Confira os níveis de **Microfone** e **Áudio da aba**. Exiba também uma imagem ou compartilhe a tela para produzir um trecho de vídeo fácil de reconhecer.
-4. Clique em **Encerrar gravação** e copie o identificador **Sessão** exibido no resultado. Abra a pasta correspondente no diretório de gravações e reproduza `audio.wav` e `video.webm`. No WAV, o lado esquerdo contém o microfone e o direito contém o áudio da aba. O WebM contém a imagem da aba.
+4. Clique em **Encerrar sessão** e copie o identificador **Sessão** exibido no resultado. Abra a pasta correspondente no diretório de gravações e reproduza `audio.wav` e `video.webm`. No WAV, o lado esquerdo contém o microfone e o direito contém o áudio da aba. O WebM contém a imagem da aba.
 
-Nesta rodada, **transcrição desativada** e **resumo desativado** são os estados esperados. O teste passa quando as duas fontes de áudio estão audíveis e o vídeo corresponde à imagem exibida na reunião.
+O teste de Gravação passa quando as duas fontes de áudio estão audíveis e o vídeo corresponde à imagem exibida na reunião.
 
 ## 6. Configure a transcrição e a IA
 
@@ -111,13 +111,13 @@ Troque o seletor e use a chave correspondente se quiser testar outro provedor. G
 
 ## 7. Faça uma reunião de teste completa
 
-1. Entre no Meet. Abra a Vendrix pelo ícone na aba da reunião, confira **Conta Demo - Homologação** em **Oportunidade da reunião** e selecione a origem configurada.
-2. Com a concordância dos participantes, clique em **Iniciar gravação** para a aba ou **Enviar bot para a reunião** para o Attendee. Se o bot ficar na sala de espera, admita-o pelo Meet e aguarde **Bot gravando a reunião**.
+1. Entre no Meet. Abra a Vendrix pelo ícone e escolha **Análise em tempo real** na home. Confira **Conta Demo - Homologação** em **Oportunidade da reunião** e selecione a origem configurada.
+2. Com a concordância dos participantes, clique em **Iniciar análise** para a aba ou **Enviar bot para a reunião** para o Attendee. Se o bot ficar na sala de espera, admita-o pelo Meet e aguarde **Bot gravando a reunião**.
 3. Use três pessoas e alterne as falas. O vendedor pode perguntar «O que falta para a homologação?». Ana pode responder «O prazo de homologação nos preocupa». Bruno pode dizer «Eu envio a lista de acessos até quinta-feira». Inclua um trecho curto de sobreposição e alguns segundos de compartilhamento de tela.
-4. Veja as falas em **Transcrição**. No Attendee, confira os nomes junto às legendas recebidas. Com Deepgram na aba do Chrome, confira **Você**, **Participante 1** e os demais rótulos atribuídos às vozes. Registre qualquer troca de falante, fala ausente ou atraso relevante.
+4. Veja as falas em **Transcrição**. Em **Papéis na reunião**, atribua **Vendedor**, **Cliente** e **Equipe de apoio** conforme as pessoas aparecem. No Attendee, confira os nomes. Na aba do Chrome, use **Você**, **Participante 1** e os demais rótulos da sessão. Registre qualquer troca de falante, fala ausente ou atraso relevante.
 5. Em **Orientação ao vivo**, abra **Referências** se houver sugestão e compare a evidência com a fala e o playbook. Se houver **Sentimento expresso**, confira se o trecho sustenta a classificação. As solicitações ao modelo agrupam falas e têm intervalo mínimo de 25 segundos, ou 40 segundos com Groq.
 6. Clique em **Destacar painel** e use **Manter no topo**, se disponível. Abra outra aba e confira se a janela continua exibindo as falas. Mantenha a aba da reunião aberta até encerrar a gravação.
-7. Clique em **Encerrar gravação** e aguarde **Resultado da sessão**. No Attendee, aguarde a saída do bot e o processamento do MP4.
+7. Clique em **Encerrar sessão** e aguarde **Resultado da sessão**. No Attendee, aguarde a saída do bot e o processamento do MP4.
 
 ## 8. Confira os arquivos e valide a memória na segunda reunião
 

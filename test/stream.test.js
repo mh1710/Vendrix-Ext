@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { EventEmitter, once } from 'node:events';
+import { mkdtemp, open, readdir, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -139,6 +139,56 @@ test('streams both channels, receives diarized segments, and persists the final 
   assert.equal(await readFile(join(directory, 'summary.md'), 'utf8'), 'Resumo de teste.\n');
 });
 
+test('separates recording and transcription even when analysis is configured', async (t) => {
+  let transcribers = 0;
+  let modelCalls = 0;
+  const { recordingsDir, url } = await setup(t, {
+    createTranscriber({ track, onSegment }) {
+      transcribers++;
+      return {
+        write() {
+          if (track === 'mic') onSegment({ track, speakerId: 'local', startMs: 0, endMs: 80, text: 'Olá.', final: true });
+        },
+        async finish() {},
+      };
+    },
+    model: { name: 'groq', label: 'Groq', async generate() { modelCalls++; return '{}'; } },
+  });
+
+  for (const sessionMode of ['recording', 'transcription']) {
+    const { socket, events } = await connect(url);
+    const ready = await start(socket, true, PROTOCOL_VERSION, { sessionMode });
+    const transcribing = sessionMode === 'transcription';
+    assert.equal(ready.sessionMode, sessionMode);
+    assert.equal(ready.transcription, transcribing ? 'enabled' : 'disabled');
+    assert.equal(ready.coachingLocal, false);
+    assert.equal(ready.coachingProvider, null);
+    const finished = waitFor(socket, 'session.finished');
+    socket.send(media(AUDIO_PACKET, block(0)));
+    socket.send(JSON.stringify({ type: 'session.end', reason: 'manual' }));
+    const { result } = await finished;
+    assert.equal(result.segmentCount, transcribing ? 1 : 0);
+    assert.equal(result.summaryStatus, 'disabled');
+    assert.equal(events.some(({ type }) => type === 'transcript.segment'), transcribing);
+    assert.deepEqual((await readdir(join(recordingsDir, ready.sessionId))).sort(), [
+      'audio.wav', 'metadata.json', ...(transcribing ? ['transcript.json'] : []),
+    ]);
+  }
+  assert.equal(transcribers, 2);
+  assert.equal(modelCalls, 0);
+});
+
+test('reports missing transcription configuration when the user selects transcription by tab', async (t) => {
+  const { recordingsDir, url } = await setup(t);
+  const { socket } = await connect(url);
+  const error = waitFor(socket, 'session.error');
+  socket.send(JSON.stringify({
+    type: 'session.start', version: PROTOCOL_VERSION, consentConfirmed: true, sessionMode: 'transcription',
+  }));
+  assert.match((await error).message, /DEEPGRAM_API_KEY/);
+  assert.deepEqual(await readdir(recordingsDir), []);
+});
+
 async function memoryCall(url, message, type = 'memory.result') {
   const { socket } = await connect(url.replace('/v1/stream', '/v1/memory'));
   const reply = waitFor(socket, type);
@@ -221,6 +271,152 @@ test('uses saved opportunity evidence in live coaching and only stores reviewed 
   assert.equal(insights.signals.pauses, 1);
   assert.equal(insights.signals.final.pauseMs, 2300);
   assert.equal(insights.signals.audibleOverlapMs, 400);
+});
+
+test('publishes a correction and affirmation while the contextual model is waiting', { timeout: 6_000 }, async (t) => {
+  const transcribers = new Map();
+  const started = Promise.withResolvers();
+  const answer = Promise.withResolvers();
+  const { recordingsDir, url } = await setup(t, {
+    createTranscriber({ track, onSegment }) {
+      transcribers.set(track, onSegment);
+      return { write() {}, async finish() {} };
+    },
+    model: {
+      name: 'groq', label: 'Groq', summaryInputChars: 6_000,
+      async generate({ input, json }) {
+        if (!json) return 'Resumo de teste.';
+        started.resolve(input);
+        return answer.promise;
+      },
+    },
+  });
+  const { socket } = await connect(url);
+  const ready = await start(socket);
+  assert.equal(ready.coachingLocal, true);
+
+  function caption(track, startMs, endMs, text, final = true) {
+    transcribers.get(track)({
+      track, speakerId: track === 'mic' ? 'local' : 'remote-0', startMs, endMs, text, final,
+    });
+  }
+
+  try {
+    caption('meet', 0, 800, 'O prazo de homologação nos preocupa.');
+    const input = await started.promise;
+    const cueId = input.transcript[0].id;
+    const correctionEvent = waitFor(socket, 'coaching.analysis', ({ analysis }) => analysis.source === 'local');
+    caption('mic', 1_000, 2_300, 'Vamos passar para outro assunto.', false);
+    caption('mic', 1_000, 2_300, 'Vamos passar para outro assunto.');
+    const { analysis: correction } = await correctionEvent;
+    assert.equal(correction.suggestion.kind, 'correction');
+    assert.match(correction.suggestion.text, /prazo/);
+    assert.deepEqual(correction.suggestion.evidence.map(({ id }) => id), [cueId, 'mic-1']);
+
+    const affirmationEvent = waitFor(socket, 'coaching.analysis', ({ analysis }) => analysis.source === 'local');
+    caption('meet', 3_000, 3_800, 'Ainda não sabemos quem valida a proposta.');
+    caption('mic', 4_000, 5_300, 'Quem precisa validar a proposta?');
+    const { analysis: affirmation } = await affirmationEvent;
+    assert.equal(affirmation.suggestion.kind, 'affirmation');
+    assert.equal(affirmation.suggestion.evidence[1].id, 'mic-3');
+
+    const contextualEvent = waitFor(socket, 'coaching.analysis', ({ analysis }) => analysis.source === 'model');
+    answer.resolve(JSON.stringify({
+      suggestion: { kind: 'correction', text: 'Pergunte pelo prazo.', evidenceIds: [cueId] },
+      sentiment: { label: 'concern', segmentId: cueId },
+    }));
+    const { analysis: contextual } = await contextualEvent;
+    assert.equal(contextual.suggestion, null);
+    assert.equal(contextual.sentiment.label, 'concern');
+  } finally {
+    answer.resolve('{}');
+  }
+
+  const finished = waitFor(socket, 'session.finished');
+  socket.send(JSON.stringify({ type: 'session.end', reason: 'manual' }));
+  await finished;
+  const insights = JSON.parse(await readFile(join(recordingsDir, ready.sessionId, 'insights.json'), 'utf8'));
+  assert.deepEqual(insights.analyses.map(({ suggestion }) => suggestion?.kind ?? null), ['correction', 'affirmation', null]);
+});
+
+test('targets multiple sellers, includes team context and keeps excluded voices out of analysis', async (t) => {
+  const callbacks = new Map();
+  const prompts = [];
+  const summaries = [];
+  const { recordingsDir, url } = await setup(t, {
+    createTranscriber({ track, onSegment }) {
+      callbacks.set(track, onSegment);
+      return { write() {}, async finish() {} };
+    },
+    model: {
+      name: 'groq', label: 'Groq',
+      async generate({ input }) {
+        prompts.push(input);
+        const buyer = input.transcript.find(({ role, text }) => role === 'interlocutor' && text.includes('preocupa'));
+        const localQuote = input.transcript.find(({ speakerId }) => speakerId === 'local');
+        return JSON.stringify({
+          suggestion: { kind: 'affirmation', targetSpeakerId: 'remote-0', text: 'Boa pergunta.', evidenceIds: [localQuote.id] },
+          sentiment: { label: 'concern', segmentId: buyer.id },
+        });
+      },
+    },
+    async summarize({ segments }) {
+      summaries.push(segments);
+      return 'Resumo simulado.';
+    },
+  });
+  const { socket } = await connect(url);
+  const ready = await start(socket, true, PROTOCOL_VERSION, { sessionMode: 'analysis' });
+  assert.deepEqual(ready.participants, [{ id: 'local', label: 'Você', role: 'seller' }]);
+
+  function caption(speakerId, startMs, text) {
+    const track = speakerId === 'local' ? 'mic' : 'meet';
+    callbacks.get(track)({ track, speakerId, startMs, endMs: startMs + 150, text, final: true });
+  }
+
+  const roster = waitFor(socket, 'session.participants', ({ participants }) => participants.length === 5);
+  caption('remote-0', 0, 'Bom dia.');
+  caption('remote-1', 200, 'A equipe já preparou a demonstração.');
+  caption('remote-2', 400, 'Podemos começar.');
+  caption('remote-3', 600, 'Comentário que não deve entrar na análise.');
+  assert.ok((await roster).participants.filter(({ role }) => role === 'unassigned').length === 4);
+
+  for (const [speakerId, role] of [['remote-0', 'seller'], ['remote-1', 'team'], ['remote-2', 'interlocutor'], ['remote-3', 'ignored']]) {
+    const updated = waitFor(socket, 'session.participants', (event) => event.rolesChanged &&
+      event.participants.some((person) => person.id === speakerId && person.role === role));
+    socket.send(JSON.stringify({ type: 'session.participantRole', speakerId, role }));
+    await updated;
+  }
+  const rejected = waitFor(socket, 'session.participantError');
+  socket.send(JSON.stringify({ type: 'session.participantRole', speakerId: 'unknown', role: 'seller' }));
+  await rejected;
+
+  const affirmation = waitFor(socket, 'coaching.analysis', ({ analysis }) => analysis.suggestion?.kind === 'affirmation');
+  caption('remote-2', 1_000, 'O prazo de homologação nos preocupa.');
+  caption('local', 1_300, 'Qual é a data-limite?');
+  assert.equal((await affirmation).analysis.suggestion.target.id, 'local');
+
+  const correction = waitFor(socket, 'coaching.analysis', ({ analysis }) => analysis.suggestion?.kind === 'correction');
+  const contextual = waitFor(socket, 'coaching.analysis', ({ analysis }) => analysis.source === 'model');
+  caption('remote-2', 2_000, 'Ainda não sabemos quem valida a proposta.');
+  caption('remote-0', 2_300, 'Vamos passar para outro assunto.');
+  assert.equal((await correction).analysis.suggestion.target.id, 'remote-0');
+  const { analysis } = await contextual;
+  assert.equal(analysis.suggestion, null);
+  assert.equal(analysis.sentiment.evidence.speakerId, 'remote-2');
+  assert.deepEqual(prompts[0].sellers.map(({ id }) => id), ['local', 'remote-0']);
+  assert.equal(prompts[0].transcript.find(({ speakerId }) => speakerId === 'remote-1').role, 'team');
+  assert.equal(prompts[0].transcript.some(({ speakerId }) => speakerId === 'remote-3'), false);
+
+  const finished = waitFor(socket, 'session.finished');
+  socket.send(JSON.stringify({ type: 'session.end', reason: 'manual' }));
+  await finished;
+  const folder = join(recordingsDir, ready.sessionId);
+  const metadata = JSON.parse(await readFile(join(folder, 'metadata.json'), 'utf8'));
+  assert.equal(metadata.participants.find(({ id }) => id === 'remote-3').role, 'ignored');
+  const transcript = JSON.parse(await readFile(join(folder, 'transcript.json'), 'utf8'));
+  assert.ok(transcript.segments.some(({ speakerId }) => speakerId === 'remote-3'));
+  assert.equal(summaries[0].some(({ speakerId }) => speakerId === 'remote-3'), false);
 });
 
 test('estimates pace using the seller’s speech and expires old measurements', () => {
@@ -307,6 +503,53 @@ test('stores interleaved WebM chunks in order without disturbing the audio seque
   assert.deepEqual(await readFile(join(directory, 'video.webm')), Buffer.concat([header, tail]));
 });
 
+test('delivers audio to transcription while a video write is blocked', async (t) => {
+  const { recordingsDir, url } = await setup(t, {
+    createTranscriber({ track, onSegment }) {
+      return {
+        write() {
+          if (track === 'mic') onSegment({ track, speakerId: 'local', startMs: 0, endMs: 80, text: 'Olá.', final: true });
+        },
+        async finish() {},
+      };
+    },
+  });
+  const header = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x80]);
+  const disk = new EventEmitter();
+  const releaseVideo = Promise.withResolvers();
+  const probePath = join(recordingsDir, 'probe');
+  const probe = await open(probePath, 'w');
+  const prototype = Object.getPrototypeOf(probe);
+  const write = prototype.write;
+  await probe.close();
+  await rm(probePath);
+  t.mock.method(prototype, 'write', async function (data, ...args) {
+    if (Buffer.isBuffer(data) && data.equals(header)) {
+      disk.emit('video');
+      await releaseVideo.promise;
+    }
+    return write.call(this, data, ...args);
+  });
+
+  const { socket } = await connect(url);
+  const { sessionId } = await start(socket, true, PROTOCOL_VERSION);
+  const videoStarted = once(disk, 'video', { signal: AbortSignal.timeout(3_000) });
+  const captionEvent = waitFor(socket, 'transcript.segment');
+  try {
+    socket.send(media(VIDEO_PACKET, header));
+    socket.send(media(AUDIO_PACKET, block(0)));
+    const [, { segment }] = await Promise.all([videoStarted, captionEvent]);
+    assert.equal(segment.text, 'Olá.');
+  } finally {
+    releaseVideo.resolve();
+  }
+
+  const finished = waitFor(socket, 'session.finished');
+  socket.send(JSON.stringify({ type: 'session.end', reason: 'manual' }));
+  assert.equal((await finished).result.status, 'completed');
+  assert.deepEqual(await readFile(join(recordingsDir, sessionId, 'video.webm')), header);
+});
+
 test('retains received video and marks it partial after a disconnect', async (t) => {
   const { recordingsDir, server, url } = await setup(t);
   const { socket } = await connect(url);
@@ -370,7 +613,10 @@ async function setupAttendee(t, options = {}) {
     }
     const botPath = `${endpoint}/${attendeeBotId}`;
     if (url.pathname === botPath) return json(200, details());
-    if (url.pathname === `${botPath}/transcript`) return json(200, fixture.rows);
+    if (url.pathname === `${botPath}/transcript`) {
+      await fixture.holdTranscript?.();
+      return json(200, fixture.rows);
+    }
     if (url.pathname === `${botPath}/leave` && request.method === 'POST') {
       fixture.leaves++;
       fixture.state = 'ended';
@@ -380,6 +626,7 @@ async function setupAttendee(t, options = {}) {
       return json(200, { url: `${fixture.baseUrl}/signed.mp4?signature=test`, start_timestamp_ms: attendeeStart });
     }
     if (url.pathname === '/signed.mp4') {
+      await fixture.holdVideo?.();
       response.writeHead(200, { 'Content-Type': 'video/mp4' });
       response.write(fixture.video.subarray(0, 5));
       setImmediate(() => response.end(fixture.video.subarray(5)));
@@ -472,6 +719,59 @@ test('shows named Attendee captions and coaching, updates them in place and save
   assert.ok(note.result);
 });
 
+test('affirms the configured Attendee seller only once across caption revisions without a model', async (t) => {
+  const { url, recordingsDir, fixture } = await setupAttendee(t, { sellerName: 'Bruno Lima' });
+  fixture.state = 'joined_recording';
+  fixture.rows = [
+    caption('p1', 'Ana', 0, 'O prazo de homologação nos preocupa.'),
+    caption('p3', 'Carla', 400, 'Qual é o prazo?'),
+  ];
+  const { socket, events } = await connect(url);
+  const captions = waitFor(socket, 'transcript.segment', ({ segment }) => segment.speakerName === 'Carla');
+  const ready = await start(socket, true, PROTOCOL_VERSION, attendeeStartMessage);
+  assert.equal(ready.coachingLocal, true);
+  assert.equal(ready.coachingProvider, null);
+  await captions;
+
+  const affirmation = waitFor(socket, 'coaching.analysis');
+  fixture.rows.push(
+    caption('p1', 'Ana', 1_000, 'Ainda não sabemos o prazo de homologação.'),
+    caption('p2', 'Bruno Lima', 1_400, 'Qual é a data-limite?'),
+  );
+  const { analysis } = await affirmation;
+  assert.equal(analysis.source, 'local');
+  assert.equal(analysis.suggestion.kind, 'affirmation');
+  assert.deepEqual(analysis.suggestion.evidence.map(({ label }) => label), ['Ana', 'Bruno Lima']);
+
+  const revision = waitFor(socket, 'transcript.segment', ({ segment }) => segment.text === 'Qual é a data limite?');
+  fixture.rows[3] = caption('p2', 'Bruno Lima', 1_400, 'Qual é a data limite?');
+  await revision;
+  const finished = waitFor(socket, 'session.finished');
+  socket.send(JSON.stringify({ type: 'session.end', reason: 'manual' }));
+  await finished;
+  assert.equal(events.filter(({ type }) => type === 'coaching.analysis').length, 1);
+  const insights = JSON.parse(await readFile(join(recordingsDir, ready.sessionId, 'insights.json'), 'utf8'));
+  assert.equal(insights.provider, null);
+  assert.equal(insights.analyses[0].suggestion.kind, 'affirmation');
+});
+
+test('records with Attendee without requesting captions in recording mode', async (t) => {
+  const { url, recordingsDir, fixture } = await setupAttendee(t);
+  fixture.state = 'joined_recording';
+  fixture.rows = [caption('p1', 'Ana', 300, 'Gravação de teste.')];
+  const { socket } = await connect(url);
+  const { sessionId, transcription } = await start(socket, true, PROTOCOL_VERSION, { ...attendeeStartMessage, sessionMode: 'recording' });
+  assert.equal(transcription, 'disabled');
+  assert.deepEqual(fixture.created.transcription_settings, { enabled: false });
+  const finished = waitFor(socket, 'session.finished');
+  socket.send(JSON.stringify({ type: 'session.end', reason: 'manual' }));
+  const { result } = await finished;
+  assert.equal(result.transcription, 'disabled');
+  assert.equal(result.videoStatus, 'complete');
+  assert.ok(fixture.requests.every(({ path }) => !path.endsWith('/transcript')));
+  assert.deepEqual((await readdir(join(recordingsDir, sessionId))).sort(), ['metadata.json', 'recording.mp4']);
+});
+
 test('does not call Attendee without consent or for a meeting outside Google Meet', async (t) => {
   const { url, recordingsDir, fixture } = await setupAttendee(t);
   for (const [consentConfirmed, fields] of [
@@ -486,6 +786,49 @@ test('does not call Attendee without consent or for a meeting outside Google Mee
   }
   assert.deepEqual(fixture.requests, []);
   assert.deepEqual(await readdir(recordingsDir), []);
+});
+
+test('detects Attendee ending during a caption request and downloads the MP4 while fetching final captions', async (t) => {
+  const { url, fixture } = await setupAttendee(t);
+  const provider = new EventEmitter();
+  const liveCaptions = Promise.withResolvers();
+  const finalCaptions = Promise.withResolvers();
+  const video = Promise.withResolvers();
+  fixture.state = 'joined_recording';
+  fixture.rows = [caption('p1', 'Ana', 300, 'Última fala.')];
+  fixture.holdTranscript = () => {
+    if (fixture.state === 'joined_recording') {
+      provider.emit('live-captions');
+      return liveCaptions.promise;
+    }
+    return finalCaptions.promise;
+  };
+  fixture.holdVideo = () => {
+    provider.emit('video');
+    return video.promise;
+  };
+  const { socket } = await connect(url);
+  try {
+    const liveRequested = once(provider, 'live-captions', { signal: AbortSignal.timeout(3_000) });
+    await Promise.all([start(socket, true, PROTOCOL_VERSION, attendeeStartMessage), liveRequested]);
+    const videoRequested = once(provider, 'video', { signal: AbortSignal.timeout(3_000) });
+    fixture.state = 'ended';
+    await videoRequested;
+
+    const captionEvent = waitFor(socket, 'transcript.segment');
+    finalCaptions.resolve();
+    assert.equal((await captionEvent).segment.text, 'Última fala.');
+    const finished = waitFor(socket, 'session.finished');
+    video.resolve();
+    const { result } = await finished;
+    assert.equal(result.reason, 'attendee-ended');
+    assert.equal(result.videoStatus, 'complete');
+    assert.equal(result.transcription, 'complete');
+  } finally {
+    liveCaptions.resolve();
+    finalCaptions.resolve();
+    video.resolve();
+  }
 });
 
 test('asks a newly created Attendee bot to leave after the client disconnects during creation', async (t) => {

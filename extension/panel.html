@@ -14,10 +14,32 @@
     </header>
     <p id="window-status" class="window-status note" role="status" hidden></p>
     <main>
-      <section class="capture" aria-labelledby="capture-title">
+      <section id="home" class="home" aria-labelledby="home-title">
+        <div class="home-heading">
+          <h1 id="home-title" tabindex="-1">Escolha o modo da reunião</h1>
+          <p id="home-meeting" class="note" role="status">Verificando a aba do Meet…</p>
+        </div>
+        <div class="mode-choices">
+          <button type="button" class="mode-choice" data-session-mode="recording">
+            <strong>Gravação</strong>
+            <span>Salve o áudio e o vídeo da reunião.</span>
+          </button>
+          <button type="button" class="mode-choice" data-session-mode="transcription">
+            <strong>Transcrição</strong>
+            <span>Grave a reunião e acompanhe as falas em texto.</span>
+          </button>
+          <button type="button" class="mode-choice" data-session-mode="analysis">
+            <strong>Análise em tempo real</strong>
+            <span>Grave, transcreva e receba insights por vendedor.</span>
+          </button>
+        </div>
+      </section>
+
+      <section id="capture" class="capture" aria-labelledby="capture-title" hidden>
+        <button id="home-back" class="secondary home-back" type="button">Voltar ao início</button>
         <div class="capture-header">
           <div>
-            <h1 id="capture-title">Copiloto</h1>
+            <h1 id="capture-title" tabindex="-1">Reunião</h1>
             <p id="phase" role="status" class="phase" data-phase="idle">Aguardando reunião</p>
           </div>
           <time id="elapsed" class="elapsed">00:00</time>
@@ -45,7 +67,7 @@
         <p id="notice" class="notice" role="status" hidden></p>
       </section>
 
-      <details id="memory" class="panel-section">
+      <details id="memory" class="panel-section" hidden>
         <summary id="memory-title">Memória comercial</summary>
         <div class="panel-fields">
           <label for="opportunity">Oportunidade da reunião</label>
@@ -78,6 +100,8 @@
         <p id="coaching-opportunity" class="note" hidden></p>
         <p id="coaching-status" class="note"></p>
         <div id="suggestion" class="suggestion" hidden>
+          <h3 id="suggestion-kind"></h3>
+          <p id="suggestion-target" class="note" hidden></p>
           <p id="suggestion-text" role="status"></p>
           <details><summary>Referências</summary><ul id="suggestion-evidence" class="memory-notes"></ul></details>
           <button id="dismiss-suggestion" class="secondary" type="button">Dispensar</button>
@@ -93,6 +117,13 @@
           <div><dt>Seu ritmo estimado</dt><dd id="pace-signal">—</dd></div>
         </dl>
       </section>
+
+      <details id="participants" class="panel-section" open hidden>
+        <summary>Papéis na reunião</summary>
+        <p class="note participant-hint">Vendedores recebem insights. Clientes e equipe de apoio fornecem contexto.</p>
+        <ul id="participant-list" class="participant-list"></ul>
+        <p id="participant-status" class="note" role="status"></p>
+      </details>
 
       <section id="outcome" aria-labelledby="outcome-title" hidden>
         <h2 id="outcome-title">Resultado da sessão</h2>
@@ -111,7 +142,7 @@
         </details>
       </section>
 
-      <section class="transcript" aria-labelledby="transcript-title">
+      <section id="transcript" class="transcript" aria-labelledby="transcript-title" hidden>
         <h2 id="transcript-title">Transcrição</h2>
         <p id="transcript-hint" class="note">As falas aparecem aqui durante a reunião.</p>
         <ol id="segments"></ol>
