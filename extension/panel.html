@@ -9,6 +9,7 @@
   <body>
     <header class="topbar">
       <span class="wordmark">Vendrix<span>.</span></span>
+      <a id="portal-link" target="_blank" rel="noopener">Portal</a>
       <button id="detach" class="secondary" type="button">Destacar painel</button>
       <button id="float" class="secondary" type="button" hidden>Manter no topo</button>
     </header>
@@ -58,6 +59,10 @@
               <option value="attendee">Bot Attendee</option>
             </select>
           </div>
+          <div id="profile-setup" class="panel-fields" hidden>
+            <label for="meeting-profile">Tipo de reunião</label>
+            <select id="meeting-profile"></select>
+          </div>
           <a id="authorize" href="microphone.html" target="_blank" rel="noopener">Autorizar microfone</a>
           <label class="consent"><input id="consent" type="checkbox"> <span id="consent-label">Todos concordaram com a gravação e o processamento do áudio e do vídeo da reunião.</span></label>
           <p id="capture-hint" class="note">O mudo do Meet não desliga o microfone da Vendrix.</p>
@@ -79,6 +84,7 @@
             <textarea id="opportunity-context" rows="4" maxlength="6000"></textarea>
             <button type="submit" class="secondary">Salvar oportunidade</button>
           </form>
+          <section id="memory-commercial" class="commercial" aria-label="Andamento da oportunidade" hidden></section>
           <div id="opportunity-history" hidden>
             <h3>Notas de reuniões anteriores</h3>
             <ul id="memory-notes" class="memory-notes"></ul>
@@ -95,10 +101,56 @@
         </div>
       </details>
 
+      <details id="seller-development" class="panel-section" hidden>
+        <summary>Meu desenvolvimento</summary>
+        <div class="panel-fields">
+          <label for="seller-profile">Perfil de vendedor</label>
+          <select id="seller-profile" disabled><option value="">Sem perfil selecionado</option></select>
+          <details class="new-seller">
+            <summary>Criar perfil</summary>
+            <form id="seller-form" class="panel-fields">
+              <label for="seller-name">Nome de exibição</label>
+              <input id="seller-name" maxlength="100" required>
+              <button class="secondary" type="submit">Salvar perfil</button>
+            </form>
+          </details>
+          <p id="seller-notice" class="note" role="status"></p>
+          <div id="seller-record" class="seller-record" hidden>
+            <p id="seller-focus"></p>
+            <button id="seller-end-focus" class="secondary" type="button" hidden>Encerrar foco</button>
+            <ul id="seller-counts" class="memory-notes" hidden></ul>
+            <div id="seller-observations" class="seller-record"></div>
+          </div>
+        </div>
+      </details>
+
+      <section id="commercial" class="commercial" aria-label="Aprovação e próximo passo" aria-live="polite" hidden></section>
+      <section id="development-live" aria-label="Prática do vendedor na reunião" class="panel-section" hidden>
+        <div class="panel-fields">
+          <label for="live-meeting-profile">Tipo de reunião</label>
+          <select id="live-meeting-profile"></select>
+          <details id="profile-detected" hidden><summary id="profile-label"></summary><p id="profile-evidence" class="note"></p></details>
+          <p id="development-warning" class="note" role="status" hidden></p>
+        </div>
+        <div id="development-card" class="suggestion" aria-live="polite" hidden>
+          <h3 id="development-kind"></h3>
+          <p id="development-target" class="note"></p>
+          <p id="development-text"></p>
+          <details id="development-citations">
+            <summary>Ver falas</summary>
+            <ul id="development-evidence" class="memory-notes"></ul>
+          </details>
+        </div>
+      </section>
       <section id="coaching" aria-labelledby="coaching-title" hidden>
         <h2 id="coaching-title">Orientação ao vivo</h2>
         <p id="coaching-opportunity" class="note" hidden></p>
         <p id="coaching-status" class="note"></p>
+        <section id="meeting-material" class="suggestion" aria-labelledby="meeting-material-title" hidden>
+          <h3 id="meeting-material-title">Material para a pergunta atual</h3>
+          <p id="material-question" class="note"></p>
+          <ul id="material-sources" class="material-sources"></ul>
+        </section>
         <div id="suggestion" class="suggestion" hidden>
           <h3 id="suggestion-kind"></h3>
           <p id="suggestion-target" class="note" hidden></p>
@@ -128,6 +180,7 @@
       <section id="outcome" aria-labelledby="outcome-title" hidden>
         <h2 id="outcome-title">Resultado da sessão</h2>
         <p id="result" class="note"></p>
+        <a id="open-meeting" target="_blank" rel="noopener">Abrir reunião no portal</a>
         <p id="summary" class="summary" hidden></p>
         <details id="review-note" class="panel-section review-note" hidden>
           <summary>Guardar nota na oportunidade</summary>

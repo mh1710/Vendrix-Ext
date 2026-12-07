@@ -1,4 +1,5 @@
 import { PARTICIPANT_ROLES } from './protocol.js';
+import { sellerOptions } from './seller-panel.js';
 
 const labels = {
   unassigned: 'Selecionar papel',
@@ -8,14 +9,14 @@ const labels = {
   ignored: 'Ignorar',
 };
 
-export function bindParticipantsPanel(updateRole) {
+export function bindParticipantsPanel(updateRole, updateSeller) {
   const list = document.getElementById('participant-list');
   const status = document.getElementById('participant-status');
   const rows = new Map();
   let currentSession;
   let formError;
 
-  return function render({ sessionId, participants = [], phase, participantWarning }) {
+  return function render({ sessionId, participants = [], sellers = [], phase, participantWarning }) {
     if (currentSession !== sessionId) {
       currentSession = sessionId;
       list.replaceChildren();
@@ -30,6 +31,9 @@ export function bindParticipantsPanel(updateRole) {
         element.className = 'participant-row';
         const name = doc.createElement('label');
         const select = doc.createElement('select');
+        const profile = doc.createElement('select');
+        profile.className = 'participant-profile';
+        profile.append(new Option('Vincular perfil de vendedor', ''), ...sellerOptions(sellers));
         select.id = `participant-role-${rows.size}`;
         name.htmlFor = select.id;
         for (const role of PARTICIPANT_ROLES) {
@@ -39,7 +43,7 @@ export function bindParticipantsPanel(updateRole) {
           select.append(option);
         }
         const session = sessionId;
-        row = { name, select, role: undefined };
+        row = { name, select, profile, role: undefined, sellerId: undefined };
         select.addEventListener('change', async () => {
           formError = undefined;
           status.textContent = '';
@@ -52,7 +56,19 @@ export function bindParticipantsPanel(updateRole) {
             status.textContent = formError;
           }
         });
-        element.append(name, select);
+        profile.addEventListener('change', async () => {
+          formError = undefined;
+          status.textContent = '';
+          try {
+            await updateSeller(session, participant.id, profile.value || null);
+          } catch (error) {
+            if (currentSession !== session) return;
+            profile.value = row.sellerId ?? '';
+            formError = error.message;
+            status.textContent = formError;
+          }
+        });
+        element.append(name, select, profile);
         list.append(element);
         rows.set(participant.id, row);
       }
@@ -62,6 +78,13 @@ export function bindParticipantsPanel(updateRole) {
         row.select.value = participant.role;
       }
       row.select.disabled = phase !== 'recording';
+      row.profile.setAttribute('aria-label', `Perfil de vendedor de ${participant.label}`);
+      row.profile.hidden = participant.role !== 'seller' || !sellers.length;
+      row.profile.disabled = phase !== 'recording';
+      if (row.sellerId !== participant.sellerId || participantWarning) {
+        row.sellerId = participant.sellerId;
+        row.profile.value = participant.sellerId ?? '';
+      }
     }
     const hint = participants.length ? (
       participants.some(({ role }) => role === 'seller') ? '' : 'Selecione quem deve receber os insights.'

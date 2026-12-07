@@ -1,3 +1,5 @@
+import { PORTAL_URL } from './protocol.js';
+
 const labels = { concern: 'Preocupação', positive: 'Posição favorável', neutral: 'Fala factual', unclear: 'Tom ambíguo' };
 const feedbackLabels = { correction: 'Correção', affirmation: 'Afirmação' };
 const seconds = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 });
@@ -6,10 +8,12 @@ export function bindCoachingPanel(formatTime) {
   const elements = Object.fromEntries([
     'coaching', 'coaching-opportunity', 'coaching-status', 'suggestion', 'suggestion-kind', 'suggestion-target', 'suggestion-text', 'suggestion-evidence',
     'dismiss-suggestion', 'sentiment', 'sentiment-label', 'sentiment-evidence', 'pause-signal', 'overlap-signal', 'pace-signal',
+    'meeting-material', 'material-question', 'material-sources',
   ].map((id) => [id, document.getElementById(id)]));
   let previousSuggestion;
   let previousSentiment;
   let previousSession;
+  let previousMaterial;
 
   function write(id, text) {
     if (elements[id].textContent !== text) elements[id].textContent = text;
@@ -17,6 +21,25 @@ export function bindCoachingPanel(formatTime) {
 
   function citation({ label, startMs, text }) {
     return `${Number.isFinite(startMs) ? `${formatTime(startMs)} · ` : ''}${label} · ${text}`;
+  }
+
+  function sourceItem(source, document) {
+    const item = document.createElement('li');
+    if (source.kind === 'document') {
+      const link = document.createElement('a');
+      const url = new URL(PORTAL_URL);
+      url.searchParams.set('fonte', source.id);
+      link.href = url.href;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.textContent = source.label;
+      const excerpt = document.createElement('p');
+      excerpt.textContent = source.text;
+      item.append(link, excerpt);
+    } else {
+      item.textContent = citation(source);
+    }
+    return item;
   }
 
   elements['dismiss-suggestion'].addEventListener('click', () => { elements.suggestion.hidden = true; });
@@ -40,6 +63,15 @@ export function bindCoachingPanel(formatTime) {
     const { suggestion, sentiment } = state;
     const newSession = previousSession !== state.sessionId;
     previousSession = state.sessionId;
+    const material = state.phase === 'recording' ? state.material : null;
+    const signature = JSON.stringify(material);
+    if (newSession || previousMaterial !== signature) {
+      previousMaterial = signature;
+      elements['meeting-material'].hidden = !material;
+      write('material-question', material ? citation(material.question) : '');
+      const list = elements['material-sources'];
+      list.replaceChildren(...(material?.sources ?? []).map((source) => sourceItem(source, list.ownerDocument)));
+    }
     if (newSession || previousSuggestion !== suggestion?.id) {
       previousSuggestion = suggestion?.id;
       elements.suggestion.hidden = !suggestion;
@@ -48,11 +80,7 @@ export function bindCoachingPanel(formatTime) {
         elements['suggestion-target'].hidden = !suggestion.target;
         write('suggestion-target', suggestion.target ? `Para ${suggestion.target.label}` : '');
         write('suggestion-text', suggestion.text);
-        elements['suggestion-evidence'].replaceChildren(...suggestion.evidence.map((source) => {
-          const item = elements.suggestion.ownerDocument.createElement('li');
-          item.textContent = citation(source);
-          return item;
-        }));
+        elements['suggestion-evidence'].replaceChildren(...suggestion.evidence.map((source) => sourceItem(source, elements.suggestion.ownerDocument)));
       }
     }
     if (newSession || previousSentiment !== sentiment?.id) {

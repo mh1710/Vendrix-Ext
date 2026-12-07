@@ -45,7 +45,7 @@ async function requestOffscreen(type, fields = {}) {
   return chrome.runtime.sendMessage({ target: 'offscreen', type, ...fields });
 }
 
-async function start({ windowId, consentConfirmed, meeting: confirmedMeeting, opportunityId, captureMode = 'browser', sessionMode }) {
+async function start({ windowId, consentConfirmed, meeting: confirmedMeeting, opportunityId, sellerId, meetingProfile, captureMode = 'browser', sessionMode }) {
   if (consentConfirmed !== true) throw new Error('Confirme que todos concordaram com a gravação.');
   if (!['browser', 'attendee'].includes(captureMode)) throw new Error('Escolha uma origem de captura.');
   if (sessionMode !== undefined && !SESSION_MODES.includes(sessionMode)) throw new Error('Selecione um modo da Vendrix.');
@@ -86,7 +86,9 @@ async function start({ windowId, consentConfirmed, meeting: confirmedMeeting, op
       }
     }
     if (request.cancelled) throw new Error('A aba de reunião mudou.');
-    return await chrome.runtime.sendMessage({ target: 'offscreen', type: 'start', ...meeting, streamId, opportunityId, captureMode, sessionMode });
+    return await chrome.runtime.sendMessage({
+      target: 'offscreen', type: 'start', ...meeting, streamId, opportunityId, sellerId, meetingProfile, captureMode, sessionMode,
+    });
   } finally {
     starting = null;
   }
@@ -128,6 +130,12 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       case 'start': return start(message);
       case 'participant.role':
         return requestOffscreen('participant.role', { sessionId: message.sessionId, speakerId: message.speakerId, role: message.role });
+      case 'participant.seller':
+        return requestOffscreen('participant.seller', { sessionId: message.sessionId, speakerId: message.speakerId, sellerId: message.sellerId });
+      case 'meeting.profile':
+        return requestOffscreen('meeting.profile', { sessionId: message.sessionId, profile: message.profile });
+      case 'development.shown':
+        return requestOffscreen('development.shown', { sessionId: message.sessionId, id: message.id });
       case 'stop': return requestOffscreen('stop');
       default: throw new Error('Comando desconhecido.');
     }

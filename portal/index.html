@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Vendrix · Portal comercial</title>
+    <link rel="stylesheet" href="/portal/portal.css">
+    <script src="/portal/portal.js" type="module"></script>
+  </head>
+  <body>
+    <a class="skip" href="#workspace">Ir para o conteúdo</a>
+    <aside class="rail">
+      <a class="brand" href="/portal/">Vendrix<span>.</span></a>
+      <nav aria-label="Portal comercial">
+        <a id="nav-meetings" href="/portal/">Reuniões</a>
+        <a id="nav-library" href="/portal/?biblioteca=1">Biblioteca comercial</a>
+      </nav>
+      <p class="installation"><span></span> Instalação local</p>
+    </aside>
+    <main id="workspace">
+      <header class="page-header">
+        <div>
+          <a id="back" class="back" hidden></a>
+          <h1 id="page-title">Reuniões</h1>
+          <p id="page-meta" class="muted" hidden></p>
+        </div>
+        <div class="actions">
+          <button id="refresh" type="button" class="secondary">Atualizar</button>
+          <button id="add-document" type="button" hidden>Adicionar material</button>
+        </div>
+      </header>
+      <p id="notice" class="notice" role="status" hidden></p>
+
+      <section id="meetings" aria-label="Reuniões gravadas" hidden>
+        <div class="toolbar">
+          <label class="field wide">Buscar reuniões<input id="meeting-query" type="search" placeholder="Título, oportunidade ou identificação"></label>
+          <label class="field">Estado<select id="meeting-status">
+            <option value="">Todos</option>
+            <option value="completed">Concluída</option>
+            <option value="interrupted">Interrompida</option>
+            <option value="active">Em andamento</option>
+          </select></label>
+        </div>
+        <p id="meeting-count" class="muted count" role="status"></p>
+        <div class="table-frame" id="meeting-table" hidden>
+          <table>
+            <thead><tr><th scope="col">Reunião</th><th scope="col">Data</th><th scope="col">Modo</th><th scope="col">Estado</th><th scope="col">Duração</th></tr></thead>
+            <tbody id="meeting-rows"></tbody>
+          </table>
+        </div>
+        <p id="meeting-empty" class="empty" hidden></p>
+      </section>
+
+      <section id="meeting" aria-label="Registro da reunião" hidden>
+        <div class="meeting-layout">
+          <section class="card recording" aria-labelledby="recording-title">
+            <h2 id="recording-title">Gravação</h2>
+            <video id="video" controls preload="metadata" playsinline hidden></video>
+            <audio id="audio" controls preload="metadata" hidden></audio>
+            <p id="recording-empty" class="muted">A gravação estará disponível quando a sessão for finalizada.</p>
+            <div id="downloads" class="actions downloads"></div>
+          </section>
+          <section class="card outcomes" aria-labelledby="summary-title">
+            <div class="section-head"><h2 id="summary-title">Resumo</h2><button type="button" class="secondary" id="edit-meeting" hidden>Editar</button></div>
+            <div id="commercial-facts" class="facts" hidden></div>
+            <p id="summary-text" class="summary-text"></p>
+            <details id="materials-used" hidden><summary>Materiais consultados na reunião</summary><ul id="material-links" class="sources"></ul></details>
+          </section>
+        </div>
+        <section class="card transcript" aria-labelledby="transcript-title">
+          <div class="section-head">
+            <h2 id="transcript-title">Transcrição</h2>
+            <input id="transcript-query" type="search" placeholder="Buscar na transcrição" aria-label="Buscar na transcrição">
+          </div>
+          <p id="transcript-empty" class="muted" hidden></p>
+          <ol id="transcript-lines"></ol>
+        </section>
+      </section>
+
+      <section id="library" aria-label="Biblioteca comercial" hidden>
+        <div class="library-layout">
+          <section class="card library-query" aria-labelledby="search-title">
+            <h2 id="search-title">Consultar os materiais</h2>
+            <form id="search-form" class="fields">
+              <label class="field">O que você quer localizar?<input id="library-query" type="search" maxlength="1000" placeholder="Ex.: prazo para homologação" required></label>
+              <label class="field">Oportunidade<select id="search-scope"></select></label>
+              <button type="submit">Buscar nas fontes</button>
+            </form>
+            <p id="search-state" class="muted" role="status" hidden></p>
+            <ol id="search-results" class="sources"></ol>
+          </section>
+          <section class="card" aria-labelledby="documents-title">
+            <h2 id="documents-title">Materiais cadastrados</h2>
+            <p id="library-empty" class="empty" hidden></p>
+            <ul id="documents" class="documents"></ul>
+          </section>
+        </div>
+      </section>
+
+      <section id="source" class="card source-view" aria-label="Trecho de material" hidden>
+        <div class="section-head"><h2 id="source-location">Trecho do documento</h2><a id="source-file" class="button secondary" target="_blank" rel="noopener">Abrir arquivo</a></div>
+        <blockquote id="source-text"></blockquote>
+      </section>
+    </main>
+
+    <dialog id="upload-dialog" aria-labelledby="upload-title">
+      <form id="upload-form" class="fields">
+        <h2 id="upload-title">Adicionar material</h2>
+        <label class="field">Arquivo<input id="document-file" type="file" accept=".pdf,.pptx,.docx,.xlsx" required></label>
+        <p class="muted">PDF, PPTX, DOCX ou XLSX de até 32 MiB.</p>
+        <label class="field">Escopo<select id="upload-scope"></select></label>
+        <p id="upload-notice" class="notice" role="status" hidden></p>
+        <div class="actions"><button type="submit">Enviar para indexação</button><button id="cancel-upload" type="button" class="secondary">Cancelar</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="edit-dialog" aria-labelledby="edit-title">
+      <form id="edit-form" class="fields">
+        <h2 id="edit-title">Editar registro</h2>
+        <label class="field">Título<input id="meeting-title-input" maxlength="120"></label>
+        <label class="field">Resumo revisado<textarea id="summary-input" rows="8" maxlength="20000"></textarea></label>
+        <p id="edit-notice" class="notice" role="status" hidden></p>
+        <div class="actions"><button type="submit">Salvar registro</button><button id="cancel-edit" type="button" class="secondary">Cancelar</button></div>
+      </form>
+    </dialog>
+  </body>
+</html>

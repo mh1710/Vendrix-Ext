@@ -10,6 +10,7 @@ import { AUDIO_PACKET, PROTOCOL_VERSION, SAMPLES_PER_BLOCK, VIDEO_PACKET } from 
 import { readSegments } from '../server/deepgram.js';
 import { createVendrixServer } from '../server/index.js';
 import { createSpeechSignals } from '../server/signals.js';
+import { createSellerStore } from '../server/seller-store.js';
 
 const extensionId = 'a'.repeat(32);
 
@@ -195,6 +196,119 @@ async function memoryCall(url, message, type = 'memory.result') {
   socket.send(JSON.stringify(message));
   return reply;
 }
+
+test('links pilot approval and the next step to client evidence in the live panel, archive and next meeting', async (t) => {
+  const transcribers = new Map();
+  const attemptedApproval = 'O cliente já aprovou o piloto. Combine a implantação.';
+  const { recordingsDir, url } = await setup(t, {
+    createTranscriber({ track, onSegment }) {
+      transcribers.set(track, onSegment);
+      return { write() {}, async finish() {} };
+    },
+    model: {
+      name: 'groq', label: 'Groq', summaryInputChars: 6_000,
+      async generate({ input, json }) {
+        if (!json) return attemptedApproval;
+        const client = input.transcript.find(({ role }) => role === 'interlocutor');
+        return JSON.stringify({
+          suggestion: { kind: 'correction', targetSpeakerId: 'local', text: attemptedApproval, evidenceIds: [client.id] },
+          sentiment: { label: 'concern', segmentId: client.id },
+        });
+      },
+    },
+  });
+  const { result: opportunity } = await memoryCall(url, { type: 'memory.saveOpportunity', name: 'Cliente do piloto', context: '' });
+  const { result: other } = await memoryCall(url, { type: 'memory.saveOpportunity', name: 'Outra oportunidade', context: '' });
+  const fields = { sessionMode: 'analysis', opportunityId: opportunity.id, timeZone: 'America/Sao_Paulo' };
+  function speak(track, startMs, text, final = true) {
+    transcribers.get(track)({ track, speakerId: track === 'mic' ? 'local' : 'remote-0', startMs, endMs: startMs + 200, text, final });
+  }
+  function selectClient(socket) {
+    socket.send(JSON.stringify({ type: 'session.participantRole', speakerId: 'remote-0', role: 'interlocutor' }));
+  }
+  async function finish(socket) {
+    const finished = waitFor(socket, 'session.finished');
+    socket.send(JSON.stringify({ type: 'session.end', reason: 'manual' }));
+    return (await finished).result;
+  }
+
+  const first = await connect(url);
+  const firstReady = await start(first.socket, true, PROTOCOL_VERSION, fields);
+  const proposed = waitFor(first.socket, 'session.commercial');
+  speak('mic', 0, 'Podemos começar o piloto na terça?');
+  assert.equal((await proposed).commercial.nextStep.status, 'proposed');
+
+  const pendingQuote = 'Ainda preciso avaliar o piloto com o financeiro.';
+  const quote = waitFor(first.socket, 'transcript.segment', ({ segment }) => segment.text === pendingQuote);
+  speak('meet', 1_000, pendingQuote);
+  const { segment } = await quote;
+  assert.equal(first.events.at(-1).type, 'transcript.segment');
+  const pending = waitFor(first.socket, 'session.commercial', ({ commercial }) => commercial.approval?.status === 'pending');
+  const contextual = waitFor(first.socket, 'coaching.analysis', ({ analysis }) => analysis.source === 'model');
+  selectClient(first.socket);
+  const { commercial } = await pending;
+  assert.equal(commercial.approval.evidence.segmentId, segment.id);
+  assert.equal(commercial.approval.evidence.sessionId, firstReady.sessionId);
+  assert.equal(commercial.approval.evidence.role, 'interlocutor');
+  assert.equal(commercial.approval.evidence.text, pendingQuote);
+  speak('mic', 2_000, 'Ótimo, então ficou aprovado.');
+  const { analysis } = await contextual;
+  assert.equal(analysis.sentiment.evidence.id, segment.id);
+  assert.equal(analysis.suggestion, null);
+
+  const firstResult = await finish(first.socket);
+  assert.deepEqual(firstResult.commercial, commercial);
+  assert.equal(firstResult.summary, undefined);
+  assert.equal(firstResult.summaryStatus, 'filtered');
+  assert.deepEqual((await memoryCall(url, { type: 'memory.get', id: opportunity.id })).result.commercial, commercial);
+
+  const second = await connect(url);
+  const secondReady = await start(second.socket, true, PROTOCOL_VERSION, fields);
+  assert.deepEqual(secondReady.commercial, commercial);
+  const conditionalQuote = 'Se o financeiro aprovar, conseguimos começar na terça.';
+  const buyerCaption = waitFor(second.socket, 'transcript.segment', ({ segment }) => segment.final);
+  speak('meet', 1_000, conditionalQuote);
+  await buyerCaption;
+  const conditioned = waitFor(second.socket, 'session.commercial', ({ commercial }) => commercial.approval?.status === 'conditional');
+  selectClient(second.socket);
+  const { commercial: conditional } = await conditioned;
+  assert.equal(conditional.approval.condition, 'Se o financeiro aprovar');
+  assert.equal(conditional.nextStep.status, 'conditional');
+  assert.deepEqual(conditional.nextStep.due, { expression: 'na terça' });
+  assert.equal(conditional.nextStep.owner, null);
+
+  const confirmedQuote = 'Aprovamos o piloto. Eu envio a lista amanhã.';
+  speak('meet', 2_000, 'Aprovamos o piloto?', true);
+  speak('meet', 2_500, confirmedQuote, false);
+  const confirmed = waitFor(second.socket, 'session.commercial', ({ commercial }) => commercial.approval?.status === 'accepted');
+  speak('meet', 3_000, confirmedQuote);
+  const { commercial: accepted } = await confirmed;
+  assert.deepEqual(second.events.filter(({ type }) => type === 'session.commercial').map(({ commercial }) => commercial.approval.status), ['conditional', 'accepted']);
+  assert.equal(accepted.approval.evidence.text, confirmedQuote);
+  assert.equal(accepted.nextStep.status, 'committed');
+  assert.equal(accepted.nextStep.action, 'Enviar a lista');
+  assert.equal(accepted.nextStep.owner.speakerId, 'remote-0');
+  assert.deepEqual(accepted.nextStep.evidence, accepted.approval.evidence);
+  const meetingDate = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeZone: fields.timeZone })
+    .format(Date.parse(accepted.nextStep.evidence.startedAt) + accepted.nextStep.evidence.startMs);
+  const expectedDue = new Date(Date.parse(meetingDate) + 86_400_000).toISOString().slice(0, 10);
+  assert.deepEqual(accepted.nextStep.due, { expression: 'amanhã', date: expectedDue });
+
+  const secondResult = await finish(second.socket);
+  assert.deepEqual(secondResult.commercial, accepted);
+  const directory = join(recordingsDir, secondReady.sessionId);
+  const insights = JSON.parse(await readFile(join(directory, 'insights.json'), 'utf8'));
+  const transcript = JSON.parse(await readFile(join(directory, 'transcript.json'), 'utf8'));
+  assert.deepEqual(insights.commercial, accepted);
+  assert.equal(transcript.segments.find(({ id }) => id === accepted.nextStep.evidence.segmentId).text, confirmedQuote);
+
+  const unrelated = await connect(url);
+  assert.equal((await start(unrelated.socket, true, PROTOCOL_VERSION, { ...fields, opportunityId: other.id })).commercial, null);
+  await finish(unrelated.socket);
+  const next = await connect(url);
+  assert.deepEqual((await start(next.socket, true, PROTOCOL_VERSION, fields)).commercial, accepted);
+  assert.deepEqual((await finish(next.socket)).commercial, accepted);
+});
 
 test('uses saved opportunity evidence in live coaching and only stores reviewed notes from the linked meeting', async (t) => {
   const prompts = [];
@@ -615,7 +729,7 @@ async function setupAttendee(t, options = {}) {
     if (url.pathname === botPath) return json(200, details());
     if (url.pathname === `${botPath}/transcript`) {
       await fixture.holdTranscript?.();
-      return json(200, fixture.rows);
+      return json(200, fixture.state === 'ended' && fixture.finalRows ? fixture.finalRows : fixture.rows);
     }
     if (url.pathname === `${botPath}/leave` && request.method === 'POST') {
       fixture.leaves++;
@@ -755,6 +869,54 @@ test('affirms the configured Attendee seller only once across caption revisions 
   assert.equal(insights.analyses[0].suggestion.kind, 'affirmation');
 });
 
+test('replaces the commercial state on Attendee revisions and discards a response based on the old caption', { timeout: 6_000 }, async (t) => {
+  const started = Promise.withResolvers();
+  const answer = Promise.withResolvers();
+  const { url, recordingsDir, fixture } = await setupAttendee(t, {
+    model: {
+      name: 'groq', label: 'Groq', summaryInputChars: 6_000,
+      async generate({ input, json }) {
+        if (!json) return 'O piloto foi aprovado.';
+        started.resolve(input);
+        return answer.promise;
+      },
+    },
+  });
+  fixture.state = 'joined_recording';
+  const seller = caption('p2', 'Bruno', 0, 'Bom dia.');
+  fixture.rows = [seller, caption('p1', 'Ana', 500, 'Aprovamos o piloto.')];
+  const { socket, events } = await connect(url);
+  const roster = waitFor(socket, 'session.participants', ({ participants }) => participants.length === 2);
+  const { sessionId } = await start(socket, true, PROTOCOL_VERSION, { ...attendeeStartMessage, sessionMode: 'analysis' });
+  await roster;
+  const accepted = waitFor(socket, 'session.commercial', ({ commercial }) => commercial?.approval?.status === 'accepted');
+  socket.send(JSON.stringify({ type: 'session.participantRole', speakerId: 'attendee-p1', role: 'interlocutor' }));
+  socket.send(JSON.stringify({ type: 'session.participantRole', speakerId: 'attendee-p2', role: 'seller' }));
+  const { evidence } = (await accepted).commercial.approval;
+  const input = await started.promise;
+  assert.equal(input.transcript.find(({ id }) => id === evidence.segmentId).text, 'Aprovamos o piloto.');
+
+  const pending = waitFor(socket, 'session.commercial', ({ commercial }) => commercial?.approval?.status === 'pending');
+  fixture.rows[1] = caption('p1', 'Ana', 500, 'Ainda não aprovamos.');
+  const { commercial } = await pending;
+  assert.equal(commercial.approval.evidence.segmentId, evidence.segmentId);
+  assert.equal(commercial.approval.evidence.text, 'Ainda não aprovamos.');
+  assert.equal(commercial.nextStep, null);
+  answer.resolve(JSON.stringify({ suggestion: null, sentiment: { label: 'positive', segmentId: evidence.segmentId } }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(events.some(({ type }) => type === 'coaching.analysis'), false);
+
+  fixture.finalRows = [seller, caption('p1', 'Ana', 500, 'Ainda não aprovamos o piloto.')];
+  const finished = waitFor(socket, 'session.finished');
+  socket.send(JSON.stringify({ type: 'session.end', reason: 'manual' }));
+  const { result } = await finished;
+  assert.equal(result.commercial.approval.status, 'pending');
+  assert.equal(result.commercial.approval.evidence.text, 'Ainda não aprovamos o piloto.');
+  const insights = JSON.parse(await readFile(join(recordingsDir, sessionId, 'insights.json'), 'utf8'));
+  assert.deepEqual(insights.commercial, result.commercial);
+  assert.equal(insights.analyses.length, 0);
+});
+
 test('records with Attendee without requesting captions in recording mode', async (t) => {
   const { url, recordingsDir, fixture } = await setupAttendee(t);
   fixture.state = 'joined_recording';
@@ -886,4 +1048,380 @@ test('finalizes automatically when Attendee ends and keeps the transcript if the
   assert.equal(fixture.leaves, 0);
   const files = await readdir(join(recordingsDir, sessionId));
   assert.deepEqual(files.sort(), ['insights.json', 'metadata.json', 'transcript.json']);
+});
+
+function control(socket, type, fields = {}) {
+  socket.send(JSON.stringify({ type, ...fields }));
+}
+
+async function assignRole(socket, speakerId, role) {
+  const changed = waitFor(socket, 'session.participants', ({ participants }) => participants.some(({ id, role: current }) => id === speakerId && role === current));
+  control(socket, 'session.participantRole', { speakerId, role });
+  await changed;
+}
+
+async function finishSession(socket) {
+  const done = waitFor(socket, 'session.finished');
+  control(socket, 'session.end', { reason: 'manual' });
+  return (await done).result;
+}
+
+test('reviews a missed opportunity and reinforces the same seller in another deal', async (t) => {
+  const callbacks = new Map();
+  const { url, recordingsDir } = await setup(t, {
+    createTranscriber({ track, onSegment }) {
+      callbacks.set(track, onSegment);
+      return { write() {}, async finish() {} };
+    },
+  });
+  const { result: lia } = await memoryCall(url, { type: 'seller.create', name: 'Lia' });
+  const { result: anotherLia } = await memoryCall(url, { type: 'seller.create', name: 'Lia' });
+  assert.notEqual(lia.id, anotherLia.id);
+  const { result: clientA } = await memoryCall(url, { type: 'memory.saveOpportunity', name: 'Cliente A', context: '' });
+  const { result: clientB } = await memoryCall(url, { type: 'memory.saveOpportunity', name: 'Cliente B', context: '' });
+
+  function speak(track, startMs, text, final = true) {
+    callbacks.get(track)({ track, speakerId: track === 'mic' ? 'local' : 'remote-0', startMs, endMs: startMs + 200, text, final });
+  }
+  function loadSeller(sellerId = lia.id) {
+    return memoryCall(url, { type: 'seller.get', sellerId }).then(({ result }) => result);
+  }
+  async function introduceBuyer(socket, text) {
+    const seen = waitFor(socket, 'transcript.segment', ({ segment }) => segment.text === text);
+    speak('meet', 500, text);
+    await seen;
+    await assignRole(socket, 'remote-0', 'interlocutor');
+  }
+
+  const first = await connect(url);
+  const firstReady = await start(first.socket, true, PROTOCOL_VERSION, { sessionMode: 'analysis', sellerId: lia.id, opportunityId: clientA.id });
+  assert.equal(firstReady.participants[0].sellerId, lia.id);
+  assert.equal(firstReady.development.profile.id, 'general');
+  const discovered = waitFor(first.socket, 'session.development', ({ development }) => development.profile.id === 'discovery');
+  speak('mic', 0, 'Hoje vamos fazer um diagnóstico.');
+  assert.match((await discovered).development.profile.evidence.text, /diagnóstico/);
+  await introduceBuyer(first.socket, 'Vou validar com o financeiro.');
+  speak('mic', 1_000, 'Vamos passar para outro assunto.');
+  const firstResult = await finishSession(first.socket);
+  assert.equal(firstResult.development.observationCount, 1);
+  assert.equal(first.events.some(({ type, development }) => type === 'session.development' && development.card), false);
+
+  const initial = await loadSeller();
+  const [missed] = initial.observations;
+  assert.deepEqual(initial.counts, []);
+  assert.equal(missed.review.status, 'pending');
+  assert.equal(missed.sellerId, lia.id);
+  assert.equal(missed.kind, 'missed');
+  assert.deepEqual(missed.evidence.map(({ role, text }) => [role, text]), [
+    ['interlocutor', 'Vou validar com o financeiro.'], ['seller', 'Vamos passar para outro assunto.'],
+  ]);
+  const review = { type: 'seller.review', sellerId: lia.id, observationId: missed.id, action: 'confirm' };
+  assert.match((await memoryCall(url, { ...review, sellerId: anotherLia.id }, 'memory.error')).message, /não pertence/);
+  await memoryCall(url, review);
+  await memoryCall(url, { type: 'seller.focus', sellerId: lia.id, observationId: missed.id });
+  assert.equal((await loadSeller()).focus.observationId, missed.id);
+  assert.deepEqual((await loadSeller(anotherLia.id)).observations, []);
+
+  const next = await connect(url);
+  const nextReady = await start(next.socket, true, PROTOCOL_VERSION, {
+    sessionMode: 'analysis', meetingProfile: 'discovery', sellerId: lia.id, opportunityId: clientB.id,
+  });
+  const reminder = waitFor(next.socket, 'session.development', ({ development }) => development.card?.kind === 'reminder');
+  await introduceBuyer(next.socket, 'Vou alinhar isso com operações.');
+  const { card: hint } = (await reminder).development;
+  assert.equal(hint.seller.id, lia.id);
+  assert.deepEqual(hint.evidence.map(({ text }) => text), ['Vou alinhar isso com operações.']);
+  const linked = waitFor(next.socket, 'session.participants', ({ participants }) => participants[0].sellerId === lia.id);
+  control(next.socket, 'session.developmentShown', { id: hint.id });
+  control(next.socket, 'session.participantSeller', { speakerId: 'local', sellerId: lia.id });
+  await linked;
+
+  const positive = waitFor(next.socket, 'session.development', ({ development }) => development.card?.kind === 'reinforcement');
+  speak('mic', 1_000, 'Quando é melhor retomar com você?', false);
+  speak('mic', 1_100, 'Quando é melhor retomar com você?');
+  const { card } = (await positive).development;
+  assert.equal(card.seller.id, lia.id);
+  assert.equal(card.evidence[1].text, 'Quando é melhor retomar com você?');
+  const nextResult = await finishSession(next.socket);
+  assert.equal(nextResult.development.observationCount, 1);
+  assert.equal(nextResult.opportunity.id, clientB.id);
+  assert.equal(nextResult.commercial, null);
+
+  const archive = JSON.parse(await readFile(join(recordingsDir, nextReady.sessionId, 'insights.json'), 'utf8')).development;
+  assert.equal(archive.shown.length, 1);
+  assert.equal(archive.shown[0].id, hint.id);
+  const applied = archive.observations[0];
+  assert.equal(applied.kind, 'demonstrated');
+  assert.equal(applied.hintShownAt, archive.shown[0].shownAt);
+  await memoryCall(url, { ...review, observationId: applied.id });
+  // Reprocessing the same final evidence keeps the observation and its review.
+  await createSellerStore(recordingsDir).saveSession(nextReady.sessionId, archive.observations);
+  const profile = await loadSeller();
+  assert.equal(profile.observations.length, 2);
+  assert.deepEqual(profile.counts.map(({ eligible, demonstrated, withoutReminder }) => [eligible, demonstrated, withoutReminder]), [[2, 1, 0]]);
+
+  await memoryCall(url, { ...review, action: 'reassign', correctedSellerId: anotherLia.id });
+  const corrected = await loadSeller(anotherLia.id);
+  assert.deepEqual(corrected.observations.map(({ id, review }) => [id, review.status]), [[missed.id, 'pending']]);
+  assert.equal((await loadSeller()).focus, null);
+});
+
+test('retires reinforcement after an Attendee caption revision and only counts the linked seller', async (t) => {
+  const { url, fixture } = await setupAttendee(t);
+  const { result: lia } = await memoryCall(url, { type: 'seller.create', name: 'Lia' });
+  const { result: rui } = await memoryCall(url, { type: 'seller.create', name: 'Rui' });
+  fixture.state = 'joined_recording';
+  fixture.rows = [caption('lia', 'Lia', 0, 'Olá.'), caption('rui', 'Rui', 300, 'Bom dia.'),
+    caption('ana', 'Ana', 600, 'Vou validar com o financeiro.')];
+  const { socket } = await connect(url);
+  const roster = waitFor(socket, 'session.participants', ({ participants }) => participants.length === 3);
+  const ready = await start(socket, true, PROTOCOL_VERSION, { ...attendeeStartMessage, sessionMode: 'analysis', meetingProfile: 'discovery', sellerId: lia.id });
+  await roster;
+  assert.equal(ready.participants.some(({ sellerId }) => sellerId), false);
+  await assignRole(socket, 'attendee-lia', 'seller');
+  await assignRole(socket, 'attendee-rui', 'seller');
+  await assignRole(socket, 'attendee-ana', 'interlocutor');
+  const linkLia = waitFor(socket, 'session.participants', ({ participants }) => participants.some(({ sellerId }) => sellerId === lia.id));
+  control(socket, 'session.participantSeller', { speakerId: 'attendee-lia', sellerId: lia.id });
+  await linkLia;
+  const duplicate = waitFor(socket, 'session.participantError');
+  control(socket, 'session.participantSeller', { speakerId: 'attendee-rui', sellerId: lia.id });
+  await duplicate;
+  const linkRui = waitFor(socket, 'session.participants', ({ participants }) => participants.some(({ sellerId }) => sellerId === rui.id));
+  control(socket, 'session.participantSeller', { speakerId: 'attendee-rui', sellerId: rui.id });
+  await linkRui;
+
+  const reinforcement = waitFor(socket, 'session.development', ({ development }) => development.card?.kind === 'reinforcement');
+  fixture.rows.push(caption('rui', 'Rui', 1_000, 'Quando podemos retomar?'));
+  const { card } = (await reinforcement).development;
+  assert.equal(card.seller.id, rui.id);
+  assert.equal(card.evidence[1].speakerId, 'attendee-rui');
+  const retracted = waitFor(socket, 'session.development', ({ development }) => development.card === null);
+  fixture.rows[3] = caption('rui', 'Rui', 1_000, 'Entendi.');
+  await retracted;
+  const result = await finishSession(socket);
+  assert.equal(result.development.observationCount, 0);
+  const { result: profile } = await memoryCall(url, { type: 'seller.get', sellerId: rui.id });
+  assert.deepEqual(profile.observations, []);
+});
+
+test('applies the follow-up criterion only to a diagnostic with an unresolved chance to act', async (t) => {
+  const callbacks = new Map();
+  const { url } = await setup(t, {
+    createTranscriber({ track, onSegment }) {
+      callbacks.set(track, onSegment);
+      return { write() {}, async finish() {} };
+    },
+  });
+  const { result: seller } = await memoryCall(url, { type: 'seller.create', name: 'Marcos' });
+  const { socket, events } = await connect(url);
+  await start(socket, true, PROTOCOL_VERSION, { sessionMode: 'analysis', sellerId: seller.id });
+  function speak(track, startMs, text) {
+    callbacks.get(track)({ track, speakerId: track === 'mic' ? 'local' : 'remote-0', startMs, endMs: startMs + 200, text, final: true });
+  }
+
+  const demo = waitFor(socket, 'session.development', ({ development }) => development.profile.id === 'demo');
+  speak('mic', 0, 'Hoje vamos demonstrar a plataforma.');
+  await demo;
+  const buyer = waitFor(socket, 'session.participants', ({ participants }) => participants.some(({ id }) => id === 'remote-0'));
+  speak('meet', 300, 'Vou validar com o financeiro.');
+  await buyer;
+  await assignRole(socket, 'remote-0', 'interlocutor');
+  speak('mic', 600, 'Quando posso retomar?');
+
+  const discovery = waitFor(socket, 'session.development', ({ development }) => development.profile.id === 'discovery');
+  speak('mic', 1_000, 'Agora vamos fazer um diagnóstico.');
+  await discovery;
+  speak('meet', 1_300, 'Vou validar com o financeiro. Te respondo amanhã.');
+  speak('mic', 1_600, 'Vamos passar para outro assunto.');
+  speak('meet', 1_900, 'Vou alinhar isso com operações.');
+
+  const manual = waitFor(socket, 'session.development', ({ development }) => development.mode === 'internal');
+  control(socket, 'session.meetingProfile', { profile: 'internal' });
+  assert.equal((await manual).development.profile.id, 'internal');
+  const restored = waitFor(socket, 'session.development', ({ development }) => development.mode === 'auto');
+  control(socket, 'session.meetingProfile', { profile: 'auto' });
+  assert.equal((await restored).development.profile.id, 'discovery');
+
+  const result = await finishSession(socket);
+  assert.equal(result.development.observationCount, 0);
+  assert.equal(events.some(({ type, development }) => type === 'session.development' && development.card), false);
+});
+
+test('practices rework impact across meetings and recognizes only a relevant seller question', async (t) => {
+  const callbacks = new Map();
+  const { url } = await setup(t, {
+    createTranscriber({ track, onSegment }) {
+      callbacks.set(track, onSegment);
+      return { write() {}, async finish() {} };
+    },
+  });
+  const { result: seller } = await memoryCall(url, { type: 'seller.create', name: 'Marina' });
+  const fields = { sessionMode: 'analysis', meetingProfile: 'discovery', sellerId: seller.id };
+  const sellerId = seller.id;
+
+  function speak(track, startMs, text) {
+    callbacks.get(track)({ track, speakerId: track === 'mic' ? 'local' : 'remote-0', startMs, endMs: startMs + 200, text, final: true });
+  }
+  async function buyer(socket, startMs, text) {
+    const heard = waitFor(socket, 'transcript.segment', ({ segment }) => segment.text === text);
+    speak('meet', startMs, text);
+    await heard;
+    await assignRole(socket, 'remote-0', 'interlocutor');
+  }
+
+  const first = await connect(url);
+  await start(first.socket, true, PROTOCOL_VERSION, fields);
+  await buyer(first.socket, 0, 'O time perde muito tempo com retrabalho.');
+  speak('mic', 1_000, 'Vamos passar para outro assunto.');
+  assert.equal((await finishSession(first.socket)).development.observationCount, 1);
+  const { result: initial } = await memoryCall(url, { type: 'seller.get', sellerId });
+  const [missed] = initial.observations;
+  assert.equal(missed.kind, 'missed');
+  assert.equal(missed.criterion.id, 'rework-impact');
+  await memoryCall(url, { type: 'seller.review', sellerId, observationId: missed.id, action: 'confirm' });
+  await memoryCall(url, { type: 'seller.focus', sellerId, observationId: missed.id });
+
+  const next = await connect(url);
+  await start(next.socket, true, PROTOCOL_VERSION, fields);
+  await buyer(next.socket, 0, 'O retrabalho na triagem consome 12 horas por mês.');
+  speak('mic', 500, 'Quanto tempo o retrabalho na triagem consome?');
+  const cue = 'A equipe precisa refazer os relatórios manualmente.';
+  const reminder = waitFor(next.socket, 'session.development', ({ development }) => development.card?.kind === 'reminder');
+  speak('meet', 1_000, cue);
+  const { card: hint } = (await reminder).development;
+  assert.equal(hint.criterion.id, 'rework-impact');
+  assert.deepEqual(hint.evidence.map(({ text }) => text), [cue]);
+  speak('mic', 1_500, 'Quanto tempo leva a implantação?');
+  const asked = 'Quanto tempo por mês a equipe perde refazendo os relatórios?';
+  const positive = waitFor(next.socket, 'session.development', ({ development }) => development.card?.kind === 'reinforcement');
+  speak('mic', 2_000, asked);
+  const { card } = (await positive).development;
+  assert.equal(card.seller.id, sellerId);
+  assert.deepEqual(card.evidence.map(({ text }) => text), [cue, asked]);
+  speak('meet', 2_500, 'Ainda não temos essa estimativa.');
+
+  const result = await finishSession(next.socket);
+  assert.equal(result.development.observationCount, 1);
+  assert.deepEqual(next.events.filter(({ type, development }) => type === 'session.development' && development.card)
+    .map(({ development }) => development.card.kind), ['reminder', 'reinforcement']);
+  const { result: profile } = await memoryCall(url, { type: 'seller.get', sellerId });
+  const observed = profile.observations.find(({ sessionId }) => sessionId === result.sessionId);
+  assert.equal(observed?.kind, 'demonstrated');
+  assert.equal(observed.evidence[1].text, asked);
+});
+
+test('manages an archived meeting and uses the central library for a client question', async (t) => {
+  const callbacks = new Map();
+  const requests = [];
+  const documentId = 'abcd0000-0000-4000-8000-000000000001';
+  const versionId = 'abcd0000-0000-4000-8000-000000000002';
+  const chunkId = 'abcd0000-0000-4000-8000-000000000003';
+  const otherChunk = 'abcd0000-0000-4000-8000-000000000004';
+  const pdf = Buffer.from('%PDF-1.7\nMaterial de exemplo.');
+  const citation = {
+    id: chunkId, document_id: documentId, version_id: versionId, version: 1, name: 'Implantação.pdf',
+    text: 'A homologação começa após o envio dos acessos.', locator: 'Página 4', pages: [4], format: 'pdf', score: 0.78,
+  };
+  let opportunityId;
+  let otherOpportunityId;
+  const library = createServer(async (request, response) => {
+    const path = new URL(request.url, 'http://127.0.0.1');
+    const chunks = [];
+    for await (const block of request) chunks.push(block);
+    const body = Buffer.concat(chunks);
+    requests.push({ path, body });
+    function json(code, value) {
+      response.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
+    }
+    if (path.pathname === '/documents' && request.method === 'POST') {
+      return json(202, { document_id: documentId, version_id: versionId, status: 'queued' });
+    }
+    if (path.pathname === '/documents') return json(200, { documents: [{ id: documentId, name: citation.name, status: 'ready' }] });
+    if (path.pathname === '/search') {
+      const query = JSON.parse(body.toString());
+      const sources = [{ ...citation, opportunity_id: opportunityId }];
+      if (query.query.startsWith('Como')) sources.push({ ...citation, id: otherChunk, opportunity_id: otherOpportunityId });
+      return json(200, { sources });
+    }
+    if (path.pathname === `/sources/${chunkId}`) return json(200, { ...citation, opportunity_id: opportunityId, active: true });
+    if (path.pathname === `/versions/${versionId}/file`) {
+      return response.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': pdf.length }).end(pdf);
+    }
+    json(404, { detail: 'Fonte não encontrada.' });
+  });
+  library.listen(0, '127.0.0.1');
+  await once(library, 'listening');
+  t.after(() => new Promise((resolve) => library.close(resolve)));
+  const { url, recordingsDir } = await setup(t, {
+    ragUrl: `http://127.0.0.1:${library.address().port}`,
+    createTranscriber({ track, onSegment }) {
+      callbacks.set(track, onSegment);
+      return { write() {}, async finish() {} };
+    },
+    async summarize() { return 'Resumo original.'; },
+  });
+  const root = new URL(url);
+  root.protocol = 'http:';
+  const get = (path, options) => fetch(new URL(path, root), options);
+  const { result: opportunity } = await memoryCall(url, { type: 'memory.saveOpportunity', name: 'Oportunidade de exemplo', context: '' });
+  const { result: other } = await memoryCall(url, { type: 'memory.saveOpportunity', name: 'Outra oportunidade', context: '' });
+  opportunityId = opportunity.id;
+  otherOpportunityId = other.id;
+
+  const portal = await get('/portal/');
+  assert.equal(portal.status, 200);
+  assert.match(await portal.text(), /Biblioteca comercial/);
+  assert.equal((await get('/portal/portal.js')).status, 200);
+  assert.equal((await (await get('/api/portal')).json()).library, true);
+  const upload = await get(`/api/library/documents?filename=${encodeURIComponent(citation.name)}&opportunityId=${opportunityId}`, { method: 'POST', body: pdf });
+  assert.equal(upload.status, 202);
+  assert.equal((await upload.json()).version_id, versionId);
+  assert.equal(requests[0].path.searchParams.get('opportunity_id'), opportunityId);
+  assert.deepEqual(requests[0].body, pdf);
+  const search = await get('/api/library/search', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query: 'acessos para começar', opportunityId }),
+  });
+  assert.equal((await search.json()).sources[0].locator, 'Página 4');
+  assert.equal(JSON.parse(requests[1].body.toString()).opportunity_id, opportunityId);
+  assert.equal((await (await get(`/api/library/sources/${chunkId}`)).json()).version_id, versionId);
+  assert.deepEqual(Buffer.from(await (await get(`/api/library/versions/${versionId}/file`)).arrayBuffer()), pdf);
+
+  const { socket } = await connect(url);
+  const ready = await start(socket, true, PROTOCOL_VERSION, { sessionMode: 'analysis', opportunityId });
+  const spoken = 'Como funciona a homologação?';
+  const identified = waitFor(socket, 'session.participants', ({ participants }) => participants.some(({ id }) => id === 'remote-0'));
+  callbacks.get('meet')({ track: 'meet', speakerId: 'remote-0', text: spoken, startMs: 300, endMs: 600, final: true });
+  await identified;
+  const reference = waitFor(socket, 'session.material', ({ material }) => Boolean(material));
+  await assignRole(socket, 'remote-0', 'interlocutor');
+  const { material } = await reference;
+  assert.equal(material.question.text, spoken);
+  assert.deepEqual(material.sources.map(({ id }) => id), [chunkId]);
+
+  const movedOn = waitFor(socket, 'session.material', ({ material }) => material === null);
+  callbacks.get('meet')({ track: 'meet', speakerId: 'remote-0', text: 'Entendi.', startMs: 900, endMs: 1_100, final: true });
+  await movedOn;
+  const webm = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x80]);
+  socket.send(media(VIDEO_PACKET, webm));
+  socket.send(media(AUDIO_PACKET, block(0)));
+  await finishSession(socket);
+
+  const path = `/api/meetings/${ready.sessionId}`;
+  const listing = await (await get('/api/meetings')).json();
+  assert.deepEqual(listing.meetings.map(({ sessionId }) => sessionId), [ready.sessionId]);
+  const detail = await (await get(path)).json();
+  assert.equal(detail.segments[0].text, spoken);
+  assert.equal(detail.materials[0].sources[0].versionId, versionId);
+  const mediaFile = await get(`${path}/assets/video.webm`, { headers: { Range: 'bytes=1-3' } });
+  assert.equal(mediaFile.status, 206);
+  assert.equal(mediaFile.headers.get('content-range'), 'bytes 1-3/5');
+  assert.deepEqual(Buffer.from(await mediaFile.arrayBuffer()), webm.subarray(1, 4));
+  const foreign = await get(path, { method: 'PATCH', headers: { Origin: 'https://example.com' }, body: '{}' });
+  assert.equal(foreign.status, 403);
+  const edited = await (await get(path, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'Implantação com a equipe', summary: 'Resumo revisado.' }) })).json();
+  assert.equal(edited.title, 'Implantação com a equipe');
+  assert.equal(edited.summary, 'Resumo revisado.');
+  assert.equal(await readFile(join(recordingsDir, ready.sessionId, 'summary.md'), 'utf8'), 'Resumo original.\n');
 });

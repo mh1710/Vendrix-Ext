@@ -130,14 +130,39 @@ summary { cursor: pointer; color: var(--text); font-weight: 650; }
   border-radius: 5px; background: var(--surface); color: var(--text); font: inherit; font-size: 12px;
 }
 .participant-row select:disabled { color: var(--muted); }
+.participant-profile { grid-column: 2; }
 #participant-status:empty { display: none; }
+.seller-record { display: grid; justify-items: start; gap: 8px; }
+.seller-observation { align-self: stretch; width: 100%; padding: 7px 0 0 9px; border-inline-start: 2px solid var(--outline); }
+.seller-observation[data-kind='demonstrated'] { border-inline-start-color: var(--accent); }
+.seller-observation details { margin-block: 5px; }
+.seller-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.seller-actions select { width: auto; max-width: 100%; }
+#seller-notice:empty { display: none; }
+#development-live .panel-fields { margin-top: 0; }
+.new-seller summary { font-size: 12px; }
 .memory-notes { margin: 5px 0 0; padding-left: 16px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .memory-notes li + li { margin-top: 5px; }
 .playbook, .review-note, .sentiment { margin-top: 10px; }
 .suggestion { margin-top: 10px; padding: 10px; border-left: 2px solid var(--accent); background: var(--surface); }
 .suggestion > p { overflow-wrap: anywhere; }
 .suggestion details { margin: 7px 0; font-size: 12px; }
+.material-sources { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 7px; }
+.material-sources li { overflow-wrap: anywhere; }
+.material-sources p { font-size: 12px; margin-top: 3px; }
 .sentiment p { overflow-wrap: anywhere; }
+.commercial {
+  display: grid; gap: 8px; padding: 11px 13px; border: 1px solid var(--outline);
+  border-inline-start: 3px solid var(--accent); border-radius: 8px; background: var(--surface); overflow-wrap: anywhere;
+}
+.commercial[data-approval='pending'], .commercial[data-approval='conditional'] { border-inline-start-color: #ffd7a9; }
+.commercial h2, .commercial blockquote { margin: 0; }
+.commercial .fields { display: grid; grid-template-columns: max-content 1fr; gap: 2px 9px; font-size: 12px; }
+.commercial .fields dt { color: var(--muted); }
+.commercial details { padding-top: 6px; border-top: 1px solid var(--outline); font-size: 12px; }
+.commercial blockquote { padding-top: 4px; color: var(--muted); }
+.commercial-guide { font-weight: 650; }
+#outcome .commercial { margin-top: 10px; }
 .signals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
 .signals dt { color: var(--muted); font-size: 11px; }
 .signals dd { font-variant-numeric: tabular-nums; color: var(--accent); }

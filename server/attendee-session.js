@@ -49,7 +49,7 @@ export function createAttendeeMeeting({
       if (previous && previous.text === text && previous.startMs === startMs &&
           previous.endMs === endMs && previous.speakerName === speakerName) continue;
       segments.set(id, entry);
-      onSegment(entry);
+      onSegment(entry, Boolean(previous));
     }
   }
 
@@ -189,6 +189,7 @@ export function createAttendeeMeeting({
   }
 
   return {
+    get startedAtMs() { return recordingStartMs; },
     async open() {
       const details = await client.create(meetingPath, sessionId, { transcriptionEnabled });
       // O estado inicial é entregue junto da confirmação da sessão.

@@ -94,6 +94,22 @@ O servidor pode entregar orientação imediata ao reconhecer, nos trechos finais
 
 As análises de contexto enviadas à IA agrupam falas finalizadas e preservam o intervalo mínimo de 25 segundos entre solicitações, ou 40 segundos com Groq. O tempo da fala até o insight inclui a entrega da transcrição pelo provedor. [Fluxo dos insights](ARQUITETURA.md#memória-comercial-e-processamento-de-ia)
 
+## Portal e biblioteca comercial
+
+Com `npm start`, abra **Portal** na extensão ou acesse [o portal local](http://127.0.0.1:8787/portal/). Abra uma reunião para ver a gravação, buscar na transcrição e revisar título e resumo. Os botões ao lado das falas levam a mídia ao minuto indicado. O resumo revisado é salvo em `portal.json` no diretório de gravações e o original fica disponível para baixar.
+
+Para ativar a biblioteca nesta mesma máquina, inicie os serviços com `docker compose up -d --build` no diretório `Vendrix/Extensao`. Configure `VENDRIX_RAG_URL=http://127.0.0.1:8788` no `.env` do servidor Node e reinicie `npm start`. O serviço usa PostgreSQL com pgvector e carrega os modelos de extração e embeddings na primeira indexação. Os documentos e os modelos ficam em volumes locais. [Composição dos serviços](compose.yaml)
+
+Em **Biblioteca comercial**, envie PDF, PPTX, DOCX ou XLSX de até 32 MiB e escolha a biblioteca comum ou uma oportunidade. O portal mostra o progresso. **Nova versão** publica o arquivo atualizado depois da indexação. A busca retorna os trechos com a versão e a localização. Ao vivo, uma pergunta do cliente identificado pode exibir **Material para a pergunta atual** no painel, com acesso à fonte. [Fluxo de processamento](ARQUITETURA.md#portal-e-biblioteca-central)
+
+### Meu desenvolvimento
+
+1. Em **Análise em tempo real**, abra **Meu desenvolvimento**, crie um perfil e selecione-o. O Chrome vincula o microfone ao perfil escolhido. No Attendee, use **Papéis na reunião** para atribuir o papel e vincular o perfil de cada vendedor. Atribua o papel **Cliente** à pessoa cuja fala abre a oportunidade de agir.
+2. Use **Detecção automática** ou selecione o tipo de reunião. Em modo automático, uma fala que declara o objetivo pode atualizar o tipo durante a conversa. O painel abre a fala usada. Você pode corrigir a escolha na sessão.
+3. Em um diagnóstico, a Vendrix observa se o vendedor perguntou quando retomar uma validação interna ou se explorou o tempo e a frequência do retrabalho. No pós-call, reveja as falas em **Meu desenvolvimento**. Confirme, descarte ou corrija a autoria. Use **Praticar** em um ponto de atenção confirmado para receber um lembrete numa conversa compatível. A nova pergunta pode gerar um reforço com sua própria evidência.
+
+A instalação guarda os perfis e as revisões em `recordings/seller-coaching.json` e arquiva as evidências finais em `insights.json`. A área pessoal mostra quantas chances confirmadas foram observadas e quantas tiveram a habilidade demonstrada. O histórico de cada perfil permanece disponível entre oportunidades e reinícios do servidor. [Critérios de validação](GUIA-VALIDACAO.md#casos-de-desenvolvimento-do-vendedor)
+
 ## Protocolo da primeira versão
 
 - A extensão abre um WebSocket para `/v1/stream` e envia `session.start` com `version: 2`, a confirmação da gravação e `sessionMode` com `recording`, `transcription` ou `analysis`. O servidor devolve `session.ready` com o ID. O servidor ainda recebe o fluxo somente de áudio da versão 1.

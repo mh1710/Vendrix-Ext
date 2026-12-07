@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createJsonStore } from './json-store.js';
 
 export class MemoryError extends Error {}
 
@@ -43,30 +44,7 @@ export function relevantSources(sources, query) {
 }
 
 export function createMemoryStore(root) {
-  const filename = join(root, 'memory.json');
-  let writes = Promise.resolve();
-
-  async function read() {
-    try {
-      return JSON.parse(await readFile(filename, 'utf8'));
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-      return { playbook: '', opportunities: [] };
-    }
-  }
-
-  function update(change) {
-    const result = writes.then(async () => {
-      const store = await read();
-      const returned = await change(store);
-      await mkdir(root, { recursive: true, mode: 0o700 });
-      await writeFile(`${filename}.tmp`, JSON.stringify(store, null, 2), { mode: 0o600 });
-      await rename(`${filename}.tmp`, filename);
-      return returned;
-    });
-    writes = result.catch(() => {});
-    return result;
-  }
+  const { read, update } = createJsonStore(root, 'memory.json', () => ({ playbook: '', opportunities: [] }));
 
   return {
     async list() {
@@ -106,12 +84,18 @@ export function createMemoryStore(root) {
       }));
       return {
         opportunity: opportunity ? { id: opportunity.id, name: opportunity.name } : null,
+        commercial: opportunity?.commercial ?? null,
         sources: [
           ...history,
           ...sourcesFromText(opportunity?.context ?? '', 'briefing', 'Contexto da oportunidade'),
           ...sourcesFromText(store.playbook, 'playbook', 'Playbook de vendas'),
         ],
       };
+    },
+    saveCommercial(opportunityId, commercial) {
+      return update((store) => {
+        opportunityById(store, opportunityId).commercial = commercial;
+      });
     },
     saveNote({ opportunityId, sessionId, segmentId, text: value }) {
       const note = text(value, 500, 'nota revisada', true);

@@ -1,8 +1,9 @@
 import { MEMORY_URL, speakerLabel } from './protocol.js';
+import { bindCommercialPanel } from './commercial-panel.js';
 
 const selectionKey = 'vendrix.opportunity';
 
-function memoryRequest(type, fields = {}) {
+export function memoryRequest(type, fields = {}) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(MEMORY_URL);
     let finished = false;
@@ -38,11 +39,12 @@ function option(value, label) {
 export function bindMemoryPanel(formatTime) {
   const elements = Object.fromEntries([
     'memory', 'memory-title', 'opportunity', 'opportunity-editor', 'opportunity-name', 'opportunity-context',
-    'opportunity-history', 'memory-notes', 'playbook-editor', 'playbook', 'memory-notice',
+    'opportunity-history', 'memory-notes', 'memory-commercial', 'playbook-editor', 'playbook', 'memory-notice',
     'review-note', 'note-editor', 'note-text', 'note-segment', 'note-notice',
   ].map((id) => [id, document.getElementById(id)]));
   const picker = elements.opportunity;
   const notice = elements['memory-notice'];
+  const renderCommercial = bindCommercialPanel(elements['memory-commercial'], formatTime);
   let selectedId = null;
   let opportunities;
   let loading;
@@ -59,6 +61,7 @@ export function bindMemoryPanel(formatTime) {
     elements['memory-title'].textContent = picked ? `Memória · ${picked.name}` : 'Memória comercial';
     elements['opportunity-editor'].hidden = !picked && id !== 'new';
     elements['opportunity-history'].hidden = true;
+    renderCommercial(null);
     elements['opportunity-name'].value = picked?.name ?? '';
     elements['opportunity-context'].value = '';
     picker.value = id;
@@ -67,6 +70,7 @@ export function bindMemoryPanel(formatTime) {
     const item = await memoryRequest('memory.get', { id });
     if (selectedId !== id) return;
     elements['opportunity-context'].value = item.context;
+    renderCommercial(item.commercial);
     const list = elements['memory-notes'];
     list.replaceChildren(...item.history.map((note) => {
       const li = document.createElement('li');
@@ -182,6 +186,12 @@ export function bindMemoryPanel(formatTime) {
         elements['note-text'].value = '';
         elements['note-notice'].textContent = '';
         elements['review-note'].open = false;
+        if (result.commercial && result.opportunity.id === selectedId) {
+          const id = selectedId;
+          memoryRequest('memory.get', { id }).then((item) => {
+            if (selectedId === id) renderCommercial(item.commercial);
+          }).catch((error) => { if (selectedId === id) notice.textContent = error.message; });
+        }
       }
       reviewId = result.sessionId;
       reviewCount = segments.size;

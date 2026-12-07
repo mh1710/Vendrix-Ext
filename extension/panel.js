@@ -1,14 +1,19 @@
-import { TRANSCRIPT_HISTORY_LIMIT } from './protocol.js';
+import { MEETING_PROFILES, PORTAL_URL, TRANSCRIPT_HISTORY_LIMIT } from './protocol.js';
 import { bindMemoryPanel } from './memory-panel.js';
 import { bindCoachingPanel } from './coaching-panel.js';
+import { bindCommercialPanel } from './commercial-panel.js';
 import { bindTranscriptPanel } from './transcript-panel.js';
 import { bindParticipantsPanel } from './participants-panel.js';
+import { bindSellerPanel } from './seller-panel.js';
+import { bindDevelopmentPanel, meetingProfileOptions } from './development-panel.js';
 
 const elements = Object.fromEntries([
   'phase', 'elapsed', 'mic-level', 'meet-level', 'setup', 'meet-hint', 'authorize', 'consent',
   'start', 'stop', 'notice', 'outcome', 'result', 'summary', 'transcript-hint', 'segments', 'detach', 'float', 'window-status',
   'capture-mode', 'capture-hint', 'consent-label', 'video-info', 'audio-channels', 'audio-signals',
-  'home', 'home-title', 'home-meeting', 'home-back', 'capture', 'capture-title', 'participants', 'transcript',
+  'home', 'home-title', 'home-meeting', 'home-back', 'capture', 'capture-title', 'participants', 'transcript', 'commercial', 'coaching',
+  'meeting-profile', 'profile-setup',
+  'portal-link', 'open-meeting',
 ].map((id) => [id, document.getElementById(id)]));
 const sourceWindow = new URLSearchParams(location.search).get('window');
 const detached = sourceWindow !== null && /^\d+$/.test(sourceWindow);
@@ -42,15 +47,28 @@ let pending = false;
 let formError;
 let transcriptFrame;
 const memory = bindMemoryPanel(formatTime);
+const sellers = bindSellerPanel(formatTime);
 const renderCoaching = bindCoachingPanel(formatTime);
+const renderCommercial = bindCommercialPanel(elements.commercial, formatTime);
 const renderSegments = bindTranscriptPanel(elements.segments, elements['transcript-hint'], formatTime);
-const renderParticipants = bindParticipantsPanel(async (sessionId, speakerId, role) => {
-  const response = await request('participant.role', { sessionId, speakerId, role });
-  if (response?.error) throw new Error(response.error);
-});
+const renderParticipants = bindParticipantsPanel(
+  (sessionId, speakerId, role) => updateSession('participant.role', { sessionId, speakerId, role }),
+  (sessionId, speakerId, sellerId) => updateSession('participant.seller', { sessionId, speakerId, sellerId }),
+);
+const renderDevelopment = bindDevelopmentPanel(formatTime,
+  (sessionId, profile) => updateSession('meeting.profile', { sessionId, profile }),
+  (sessionId, id) => updateSession('development.shown', { sessionId, id }),
+);
+meetingProfileOptions(elements['meeting-profile']);
+elements['portal-link'].href = PORTAL_URL;
 
 function request(type, fields = {}) {
   return chrome.runtime.sendMessage({ target: 'worker', type, windowId, ...fields });
+}
+
+async function updateSession(type, fields) {
+  const response = await request(type, fields);
+  if (response?.error) throw new Error(response.error);
 }
 
 function formatTime(milliseconds = 0) {
@@ -71,6 +89,8 @@ function renderControls() {
   if (elements['home-meeting'].textContent !== meetingStatus) elements['home-meeting'].textContent = meetingStatus;
   const isAnalysis = selectedMode === 'analysis';
   memory.hideDuringCapture(locked || !isAnalysis);
+  sellers.show(isAnalysis && !locked);
+  elements['profile-setup'].hidden = !isAnalysis;
   elements.transcript.hidden = !selectedMode || selectedMode === 'recording';
   if (!selectedMode) return;
   const mode = modes[selectedMode];
@@ -123,25 +143,38 @@ function renderState() {
   renderControls();
   const isAnalysis = selectedMode === 'analysis';
   renderCoaching(isAnalysis ? view : idleState);
+  renderDevelopment(isAnalysis ? view : idleState);
   elements.participants.hidden = !isAnalysis || !view.participants;
   renderParticipants(isAnalysis ? view : idleState);
 
   const result = view.result;
+  sellers.review(result);
+  if (result && elements.commercial.parentElement !== elements.outcome) elements.summary.before(elements.commercial);
+  if (!result && elements.commercial.parentElement === elements.outcome) elements.coaching.before(elements.commercial);
+  renderCommercial(result ? result.commercial : view.commercial, { sessionId: view.sessionId, guide: view.phase === 'recording' });
   memory.review(result, finalSegments);
   elements.outcome.hidden = !result;
   if (result) {
+    const meetingUrl = new URL(PORTAL_URL);
+    meetingUrl.searchParams.set('reuniao', result.sessionId);
+    elements['open-meeting'].href = meetingUrl.href;
     const status = usesBot ? '' : result.status === 'completed' ? 'Áudio salvo' : 'Áudio parcial salvo';
     const transcript = { disabled: 'transcrição desativada', missing: 'transcrição indisponível' }[result.transcription]
       ?? `${result.segmentCount} ${result.segmentCount === 1 ? 'trecho' : 'trechos'}${result.transcription === 'partial' ? ' (transcrição parcial)' : ''}`;
     const summaryStatus = {
-      failed: 'resumo indisponível', disabled: 'resumo desativado', 'no-transcript': 'resumo sem dados',
+      failed: 'resumo indisponível', disabled: 'resumo desativado', 'no-transcript': 'resumo sem dados', filtered: 'resumo da IA retido para revisão',
     }[result.summaryStatus];
     const videoLabels = usesBot
       ? { complete: 'MP4 salvo', partial: 'MP4 parcial salvo', missing: 'MP4 indisponível' }
       : { complete: 'vídeo salvo', partial: 'vídeo parcial salvo', missing: 'vídeo indisponível' };
     const videoStatus = videoLabels[result.videoStatus];
+    const observations = result.development?.observationCount;
+    const observationStatus = observations && (result.development.reviewUnavailable ? 'observações arquivadas na sessão'
+      : `${observations} ${observations === 1 ? 'observação' : 'observações'} em Meu desenvolvimento`);
     elements.result.textContent = [
-      status, videoStatus, selectedMode !== 'recording' && transcript, isAnalysis && summaryStatus, `Sessão ${result.sessionId}`,
+      status, videoStatus, selectedMode !== 'recording' && transcript, isAnalysis && summaryStatus,
+      MEETING_PROFILES[result.development?.profile.id], observationStatus,
+      `Sessão ${result.sessionId}`,
     ].filter(Boolean).join(' · ');
     elements.summary.hidden = !result.summary;
     elements.summary.textContent = result.summary ?? '';
@@ -293,8 +326,8 @@ elements['capture-mode'].addEventListener('change', () => {
 elements.start.addEventListener('click', async () => {
   if (!selectedMode) return;
   const isAnalysis = selectedMode === 'analysis';
-  if (isAnalysis && memory.busy) {
-    formError = 'Aguarde a memória comercial carregar ou terminar de salvar.';
+  if (isAnalysis && (memory.busy || sellers.busy)) {
+    formError = 'Aguarde a memória e o perfil terminarem de carregar ou salvar.';
     renderState();
     return;
   }
@@ -304,6 +337,7 @@ elements.start.addEventListener('click', async () => {
   try {
     const response = await request('start', {
       consentConfirmed: elements.consent.checked, meeting, opportunityId: isAnalysis ? memory.opportunityId : undefined,
+      sellerId: isAnalysis ? sellers.sellerId : undefined, meetingProfile: isAnalysis ? elements['meeting-profile'].value : undefined,
       captureMode: elements['capture-mode'].value, sessionMode: selectedMode,
     });
     if (response.error) formError = response.error;

@@ -8,6 +8,7 @@ A Vendrix acompanha uma reunião autorizada, exibe transcrição e orientação 
 - [Captura pelo Bot Attendee](#captura-pelo-bot-attendee)
 - [Protocolo e atualização do painel](#protocolo-e-atualização-do-painel)
 - [Memória comercial e processamento de IA](#memória-comercial-e-processamento-de-ia)
+- [Portal e biblioteca central](#portal-e-biblioteca-central)
 - [Encerramento e arquivos](#encerramento-e-arquivos)
 - [Testes e diagnóstico](#testes-e-diagnóstico)
 
@@ -206,6 +207,40 @@ flowchart LR
 3. **Em paralelo**, o modelo recebe até nove falas recentes dos papéis selecionados em uma janela de 90 s e recupera fontes da memória. As chamadas são agrupadas, com intervalo mínimo de 25 s ou 40 s com Groq. Com vários vendedores, o servidor exige uma fala do destinatário para publicar a orientação. O painel identifica o destinatário e mantém a orientação mais recente enquanto o sentimento expresso é atualizado. As análises publicadas são preservadas em `insights.json`. [Composição e validação](server/coaching.js) · [Exibição de referências](extension/coaching-panel.js)
 4. **Após o encerramento**, o servidor ordena as falas e usa os papéis selecionados para montar a entrada do resumo. O modelo organiza decisões, objeções e próximos passos. Quando a entrada excede o orçamento do provedor, usa uma amostra de trechos distribuídos ao longo da reunião e identifica essa condição no resumo. O conteúdo final fica em `summary.md`. [Geração do resumo](server/summary.js) · [Seleção de provedor](server/models.js)
 5. **Após revisar a fala**, a pessoa pode salvar uma nota pelo painel. `memory.saveNote` valida a oportunidade, o ID da sessão e o trecho final no arquivo salvo. A nota fica disponível para recuperação nas reuniões seguintes da mesma oportunidade. [Vínculo e persistência da nota](server/memory.js)
+
+### Desenvolvimento do vendedor
+
+O canal `/v1/memory` atende o cadastro e a revisão com `seller.list`, `seller.create`, `seller.get`, `seller.review` e `seller.focus`. O servidor usa a mesma origem autorizada da memória comercial e persiste por perfil em `seller-coaching.json`. `session.start` recebe opcionalmente `sellerId` e `meetingProfile`. `session.participantSeller` vincula uma voz com papel de vendedor ao perfil da instalação. O painel recebe o vínculo em `session.participants`. [Persistência](server/seller-store.js) · [Controles da sessão](server/index.js)
+
+`session.development` atualiza o tipo da reunião e o cartão de prática a partir de falas finais. `session.meetingProfile` corrige a seleção. `session.developmentShown` registra que um painel renderizou o cartão, com horário no servidor. Uma resposta posterior à exibição é registrada como observação. A avaliação da habilidade usa a fala e o papel do vendedor. [Motor de desenvolvimento](server/development.js) · [Painel](extension/development-panel.js)
+
+O encerramento recalcula os casos com as legendas finais e escreve evidências e exibições em `insights.json`. Somente observações confirmadas entram na contagem por habilidade, contexto e versão. Os perfis identificam pessoas dentro da instalação local. A autenticação por vendedor e empresa integra o plano da versão compartilhada. [Área pessoal e revisão](extension/seller-panel.js) · [Plano técnico](PLANO-EXECUCAO.md#guardar-o-aprendizado-do-vendedor)
+
+## Portal e biblioteca central
+
+```mermaid
+flowchart LR
+    Portal["Portal de reuniões e materiais"] --> Node["Servidor Vendrix"]
+    Ext["Extensão Chrome"] --> Node
+    Node --> Sessions["Mídia, transcrições e resumos salvos"]
+    Node --> Library["Serviço da biblioteca"]
+    Files["PDF · PPTX · DOCX · XLSX"] --> Portal
+    Library --> Extract["Docling · extração, OCR e estrutura"]
+    Extract --> Embed["HybridChunker e BGE-M3"]
+    Embed --> Index["PostgreSQL com pgvector"]
+    Index --> Library
+    Library -->|"Trechos com fonte e versão"| Node
+```
+
+**Portal.** `/portal/` é servido no mesmo processo local. `/api/meetings` lista sessões e `/api/meetings/{id}` abre o registro. A mídia aceita intervalos de bytes para buscar o minuto. `portal.json` guarda edições do título e do resumo sem alterar a transcrição nem o artefato original. Os arquivos são servidos da pasta da sessão com nomes conhecidos. [API do portal](server/portal.js) · [Interface](portal/index.html)
+
+**Ingestão.** O servidor valida o escopo e o formato e envia o original ao serviço da biblioteca. PostgreSQL guarda originais, versões e a fila. O worker usa Docling com OCR Tesseract para PDF e preserva a estrutura disponível nos documentos nativos. O segmentador HybridChunker usa o tokenizador do BGE-M3. A publicação dos trechos e do estado indexado ocorre em uma transação. Uma falha na extração deixa a versão anterior disponível. [Extração e OCR](rag/ingest.py) · [Fila e versões](rag/store.py) · [Documentação do Docling](https://docling-project.github.io/docling/concepts/chunking/)
+
+**Recuperação.** O BGE-M3 gera vetores densos de 1024 dimensões. A consulta filtra versões prontas e escolhe a vigente de cada material no escopo comum e na oportunidade selecionada. Em seguida, ordena por similaridade de cosseno. Cada trecho preserva o arquivo, a versão e a localização fornecida pelo conversor. O portal abre o original e usa a página indicada quando a fonte é PDF. [Consulta semântica](rag/store.py) · [BGE-M3](https://huggingface.co/BAAI/bge-m3) · [pgvector](https://github.com/pgvector/pgvector)
+
+**Durante a reunião.** Uma pergunta final do cliente aciona a consulta. `session.material` mostra o trecho da biblioteca com a fala que abriu a busca. O painel remove a referência quando a pergunta é revisada, substituída ou perde a janela de relevância. A análise contextual pode receber esses mesmos trechos quando há um provedor de IA configurado. O resultado arquiva os materiais apresentados cuja fala de referência continua válida. [Recuperação ao vivo](server/live-library.js) · [Contexto do modelo](server/coaching.js)
+
+**Instalação.** A biblioteca roda em um serviço local com PostgreSQL em volume privado. O portal e a extensão usam a instalação como perímetro de acesso. A versão compartilhada prevê contas e autorização por empresa, vendedor e oportunidade. [Configuração local](README.md#portal-e-biblioteca-comercial)
 
 ## Encerramento e arquivos
 

@@ -13,6 +13,12 @@ import { createMemoryStore, MemoryError } from './memory.js';
 import { createCoaching } from './coaching.js';
 import { createParticipants } from './participants.js';
 import { createSpeechSignals } from './signals.js';
+import { createCommercialTracker, meetingCalendar, mentionsCommercialDecision } from './commercial.js';
+import { createDevelopment, validProfile } from './development.js';
+import { createSellerStore } from './seller-store.js';
+import { createPortal } from './portal.js';
+import { createRagClient } from './rag-client.js';
+import { createLiveLibrary } from './live-library.js';
 
 const DEFAULT_DIRECTORY = fileURLToPath(new URL('../recordings', import.meta.url));
 const MAX_BLOCK_BYTES = SEQUENCE_BYTES + SAMPLES_PER_BLOCK * BYTES_PER_FRAME;
@@ -45,7 +51,7 @@ function splitPcm(stereo) {
   return { mic, meet };
 }
 
-function serveMemory(socket, memory) {
+function serveMemory(socket, memory, sellers) {
   const timer = setTimeout(() => socket.terminate(), 5_000);
   socket.on('error', () => {});
   socket.once('close', () => clearTimeout(timer));
@@ -61,6 +67,11 @@ function serveMemory(socket, memory) {
         case 'memory.savePlaybook': await memory.savePlaybook(message.playbook); break;
         case 'memory.saveOpportunity': result = await memory.saveOpportunity(message); break;
         case 'memory.saveNote': result = await memory.saveNote(message); break;
+        case 'seller.list': result = await sellers.list(); break;
+        case 'seller.create': result = await sellers.create(message.name); break;
+        case 'seller.get': result = await sellers.get(message.sellerId); break;
+        case 'seller.review': await sellers.review(message); break;
+        case 'seller.focus': await sellers.setFocus(message); break;
         default: throw new ProtocolError('Comando de memória inválido.');
       }
       send(socket, 'memory.result', { result });
@@ -113,11 +124,25 @@ function serveSession(socket, config, release) {
     if (opportunityId != null && (!config.memory || typeof opportunityId !== 'string' || !opportunityId)) {
       throw new ProtocolError('Selecione uma oportunidade cadastrada na memória comercial.');
     }
+    const profileMode = managedParticipants ? (message.meetingProfile ?? 'auto') : undefined;
+    if (managedParticipants && !validProfile(profileMode)) throw new ProtocolError('Selecione um tipo de reunião válido.');
+    const sellerId = managedParticipants ? message.sellerId : undefined;
     clearTimeout(timer);
-    const memory = analysisEnabled && config.memory ? await config.memory.snapshot(opportunityId) : { opportunity: null, sources: [] };
+    const [memory, sellerProfiles] = await Promise.all([
+      analysisEnabled && config.memory ? config.memory.snapshot(opportunityId) : { opportunity: null, sources: [] },
+      managedParticipants && config.sellers ? config.sellers.snapshot().catch((error) => {
+        console.error(`Falha ao carregar perfis de vendedor (${error.code ?? error.name}).`);
+        send(socket, 'session.warning', { message: 'Os perfis de vendedor estão indisponíveis nesta sessão.' });
+        return [];
+      }) : [],
+    ]);
+    if (sellerId != null && !sellerProfiles.some(({ id }) => id === sellerId)) {
+      throw new MemoryError('Selecione um perfil de vendedor cadastrado nesta instalação.');
+    }
     if (sealed) return;
     const sessionId = randomUUID();
     const recording = await (usesAttendee ? createArchive : createRecording)(config.recordingsDir, sessionId);
+    const calendar = managedParticipants ? meetingCalendar(message.timeZone) : null;
     session = {
       sessionId, captureMode, sessionMode, legacy, transcriptionEnabled, managedParticipants,
       version: message.version, startedAt: new Date().toISOString(), nextSequence: 0, lastProgressMs: 0, recording,
@@ -128,12 +153,33 @@ function serveSession(socket, config, release) {
     const coachingLocal = analysisEnabled && transcriptionEnabled && (managedParticipants || !usesAttendee || Boolean(config.sellerName));
     if (analysisEnabled && transcriptionEnabled && (coachingLocal || config.model)) {
       session.participants = createParticipants({ captureMode, sellerName: config.sellerName, managed: managedParticipants });
+      if (managedParticipants) {
+        if (config.rag) session.library = createLiveLibrary({
+          rag: config.rag, opportunityId: opportunity?.id, roleOf: session.participants.roleOf,
+          onChange: (material) => send(socket, 'session.material', { material }),
+        });
+        if (config.sellers) {
+          session.development = createDevelopment({
+            sessionId, startedAt, mode: profileMode, participants: session.participants, sellers: sellerProfiles,
+            initialSellerId: usesAttendee ? undefined : sellerId,
+            onChange: (development) => send(socket, 'session.development', { development }),
+          });
+        }
+        session.commercial = createCommercialTracker({
+          sessionId, startedAt, calendar, previous: memory.commercial, roleOf: session.participants.roleOf,
+          originMs: () => usesAttendee ? session.attendee?.startedAtMs : Date.parse(startedAt),
+          onChange: (commercial) => send(socket, 'session.commercial', { commercial }),
+        });
+      }
       session.coaching = createCoaching({
         model: config.model, memory, participants: session.participants,
         getAudioState: usesAttendee || managedParticipants ? undefined : () => {
           const atMs = recording.durationMs;
           return { atMs, signals: session.signals.snapshot(atMs) };
         },
+        allowSuggestion: session.commercial ? ({ text, evidence }) => !mentionsCommercialDecision(text) &&
+          !evidence.some(({ kind, id }) => kind === 'transcript' && session.commercial.uses(id)) : undefined,
+        getDocumentSources: session.library?.sourcesFor,
         onAnalysis: (analysis) => send(socket, 'coaching.analysis', { analysis }),
         onIssue: (message) => send(socket, 'coaching.warning', { message }),
       });
@@ -184,20 +230,33 @@ function serveSession(socket, config, release) {
     if (sealed) return;
     send(socket, 'session.ready', {
       sessionId, opportunity, captureMode, sessionMode, botState, transcription: transcriptionEnabled ? 'enabled' : 'disabled',
-      participants: managedParticipants ? session.participants.list() : undefined,
+      participants: managedParticipants ? participantList() : undefined,
+      commercial: session.commercial?.state,
+      development: session.development?.state, sellers: session.development?.sellerList,
       coachingLocal, coachingProvider: session.coaching && config.model ? config.model.label : null,
     });
     if (usesAttendee) session.attendee.start();
     else resetIdleTimeout();
   }
 
-  function publishSegment(segment) {
+  function participantList() {
+    return session.participants.list().map((person) => ({ ...person, sellerId: session.development?.sellerOf(person.id) }));
+  }
+
+  function publishSegment(segment, revised = false) {
     const participants = session.participants;
     if (segment.final && participants?.observe(segment) && session.managedParticipants) {
-      send(socket, 'session.participants', { participants: participants.list() });
+      send(socket, 'session.participants', { participants: participantList() });
     }
-    send(socket, 'transcript.segment', { segment });
-    if (segment.final) session.coaching?.add(segment);
+    const replacesEvidence = revised && Boolean(session.commercial);
+    if (replacesEvidence) session.coaching.reviseSegment(segment.id);
+    send(socket, 'transcript.segment', { segment, revised: replacesEvidence || undefined });
+    if (segment.final) {
+      session.commercial?.add(segment);
+      session.coaching?.add(segment);
+      session.development?.add(segment);
+      session.library?.add(segment);
+    }
   }
 
   function setParticipantRole({ speakerId, role }) {
@@ -208,8 +267,20 @@ function serveSession(socket, config, release) {
       return;
     }
     if (role === previous) return;
-    send(socket, 'session.participants', { participants: participants.list(), rolesChanged: true });
+    if (role !== 'seller') session.development?.clearSeller(speakerId);
+    send(socket, 'session.participants', { participants: participantList(), rolesChanged: true });
     session.coaching.rolesChanged();
+    session.commercial?.refresh();
+    session.development?.refresh();
+    session.library?.refresh();
+  }
+
+  function setParticipantSeller({ speakerId, sellerId }) {
+    if (!session.development?.setSeller(speakerId, sellerId)) {
+      send(socket, 'session.participantError', { message: 'Escolha um perfil disponível para a voz de um vendedor.' });
+      return;
+    }
+    send(socket, 'session.participants', { participants: participantList() });
   }
 
   function resetIdleTimeout() {
@@ -285,6 +356,8 @@ function serveSession(socket, config, release) {
       const { recording, sessionId, startedAt, captureMode, sessionMode, transcribers, opportunity, signals } = session;
       const stoppedAt = new Date().toISOString();
       const analyses = session.coaching?.stop() ?? [];
+      session.development?.stop();
+      session.library?.stop();
       const artifacts = {};
       if (session.legacy || session.transcriptionEnabled) artifacts.transcript = 'transcript.json';
       if (sessionMode === 'analysis') artifacts.insights = 'insights.json';
@@ -327,13 +400,20 @@ function serveSession(socket, config, release) {
         }
       }
       segments.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+      session.commercial?.refresh();
+      const commercial = session.commercial?.state;
+      const completeConversation = session.attendee
+        ? bot?.state === 'ended' && ['manual', 'attendee-ended'].includes(reason) : status === 'completed';
+      const development = session.development?.archive(completeConversation && transcription === 'complete');
       const summarySegments = session.managedParticipants
-        ? segments.filter(({ speakerId }) => ['seller', 'interlocutor', 'team'].includes(session.participants.roleOf(speakerId)))
+        ? segments.filter(({ speakerId, id }) => ['seller', 'interlocutor', 'team'].includes(session.participants.roleOf(speakerId)) &&
+          !session.commercial?.uses(id))
         : segments;
       const summarize = sessionMode === 'analysis' ? config.summarize : undefined;
       const result = {
-        sessionId, captureMode, sessionMode, status, reason, durationMs, transcription, opportunity, segmentCount: segments.length,
-        summaryStatus: summarize ? (summarySegments.length ? 'pending' : 'no-transcript') : 'disabled',
+        sessionId, captureMode, sessionMode, status, reason, durationMs, transcription, opportunity, segmentCount: segments.length, commercial,
+        development: development ? { profile: development.profile, observationCount: development.observations.length } : undefined,
+        summaryStatus: summarize ? (summarySegments.length ? 'pending' : commercial ? 'commercial-only' : 'no-transcript') : 'disabled',
       };
       if (videoBytes !== undefined) {
         result.videoBytes = videoBytes;
@@ -341,27 +421,52 @@ function serveSession(socket, config, release) {
       }
       const metadata = () => JSON.stringify({
         ...result, startedAt, stoppedAt, consentConfirmed: true, channels, artifacts, trackFailures, bot,
-        participants: session.managedParticipants ? session.participants.list() : undefined,
+        participants: session.managedParticipants ? participantList() : undefined,
       }, null, 2);
       if (artifacts.transcript) {
         await recording.writeArtifact(artifacts.transcript, JSON.stringify({ sessionId, transcription, segments }, null, 2));
       }
       if (artifacts.insights) {
         await recording.writeArtifact(artifacts.insights, JSON.stringify({
-          sessionId, opportunity, provider: session.coaching && config.model ? config.model.name : null,
-          signals: signals?.archive(durationMs) ?? null, analyses,
+          sessionId, opportunity, commercial, development, provider: session.coaching && config.model ? config.model.name : null,
+          signals: signals?.archive(durationMs) ?? null, analyses, materials: session.library?.archive(segments),
         }, null, 2));
       }
       await recording.writeArtifact('metadata.json', metadata());
+      if (development?.observations.length) {
+        try {
+          await config.sellers.saveSession(sessionId, development.observations);
+        } catch (error) {
+          console.error(`Falha ao salvar observações do vendedor (${error.code ?? error.name}).`);
+          result.development.reviewUnavailable = true;
+          await recording.writeArtifact('metadata.json', metadata());
+          send(socket, 'session.warning', { message: 'As observações foram arquivadas na sessão. O perfil do vendedor não foi atualizado.' });
+        }
+      }
+      if (opportunity && [commercial?.approval, commercial?.nextStep].some((fact) => fact?.evidence.sessionId === sessionId)) {
+        try {
+          await config.memory.saveCommercial(opportunity.id, commercial);
+        } catch (error) {
+          console.error(`Falha ao salvar o andamento comercial (${error.code ?? error.name}).`);
+          send(socket, 'session.warning', { message: 'O andamento foi salvo na sessão. A memória da oportunidade não foi atualizada.' });
+        }
+      }
 
       let summary;
       if (result.summaryStatus === 'pending') {
         try {
-          const text = await summarize({ segments: summarySegments, partial: status === 'interrupted' || transcription === 'partial' });
-          await recording.writeArtifact('summary.md', `${text}\n`);
-          summary = text;
-          artifacts.summary = 'summary.md';
-          result.summaryStatus = 'complete';
+          const text = await summarize({
+            segments: summarySegments, partial: status === 'interrupted' || transcription === 'partial',
+            commercialReserved: Boolean(session.commercial),
+          });
+          if (session.commercial && mentionsCommercialDecision(text)) {
+            result.summaryStatus = 'filtered';
+          } else {
+            await recording.writeArtifact('summary.md', `${text}\n`);
+            summary = text;
+            artifacts.summary = 'summary.md';
+            result.summaryStatus = 'complete';
+          }
         } catch {
           result.summaryStatus = 'failed';
         }
@@ -401,6 +506,13 @@ function serveSession(socket, config, release) {
           if (!session) await start(message);
           else if (message?.type === 'session.end' && END_REASONS.has(message.reason)) await finish(message.reason);
           else if (message?.type === 'session.participantRole') setParticipantRole(message);
+          else if (message?.type === 'session.participantSeller') setParticipantSeller(message);
+          else if (message?.type === 'session.developmentShown') session.development?.shown(message.id);
+          else if (message?.type === 'session.meetingProfile') {
+            if (!session.development?.setMode(message.profile)) {
+              send(socket, 'session.developmentError', { message: 'Não foi possível alterar o tipo da reunião.' });
+            }
+          }
           else throw new ProtocolError('Comando inválido durante a gravação.');
         }
       } catch (error) {
@@ -424,17 +536,22 @@ function serveSession(socket, config, release) {
   };
 }
 
-export function createVendrixServer({ recordingsDir = DEFAULT_DIRECTORY, extensionId, createTranscriber, summarize, model, attendee, sellerName } = {}) {
+export function createVendrixServer({ recordingsDir = DEFAULT_DIRECTORY, extensionId, createTranscriber, summarize, model, attendee, sellerName, ragUrl } = {}) {
   if (extensionId && !extensionIdPattern.test(extensionId)) throw new Error('VENDRIX_EXTENSION_ID inválido.');
   if ((createTranscriber || summarize || model || attendee?.key) && !extensionId) throw new Error('Defina VENDRIX_EXTENSION_ID ao usar provedores externos.');
   const attendeeClient = attendee?.key ? createAttendeeClient(attendee) : null;
   const memory = extensionId ? createMemoryStore(recordingsDir) : null;
+  const sellers = extensionId ? createSellerStore(recordingsDir) : null;
+  const rag = createRagClient(ragUrl);
   const summary = summarize ?? (model ? (input) => summarizeMeeting({ ...input, model }) : undefined);
-  const sessionConfig = { recordingsDir, createTranscriber, summarize: summary, model, memory, attendee: attendeeClient, sellerName: sellerName?.trim() };
+  const sessionConfig = { recordingsDir, createTranscriber, summarize: summary, model, memory, sellers, rag, attendee: attendeeClient, sellerName: sellerName?.trim() };
+  const portal = createPortal({ recordingsDir, memory, rag });
   const http = createServer((request, response) => {
-    const health = request.method === 'GET' && request.url === '/healthz';
-    response.writeHead(health ? 200 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    response.end(JSON.stringify(health ? { status: 'ok' } : { error: 'not found' }));
+    if (request.method === 'GET' && request.url === '/healthz') {
+      response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end('{"status":"ok"}');
+    } else {
+      void portal(request, response);
+    }
   });
   const streaming = new WebSocketServer({ noServer: true, maxPayload: 1 + MAX_VIDEO_CHUNK_BYTES, perMessageDeflate: false });
   let active;
@@ -450,7 +567,7 @@ export function createVendrixServer({ recordingsDir = DEFAULT_DIRECTORY, extensi
     }
     streaming.handleUpgrade(request, connection, head, (socket) => {
       if (request.url === '/v1/memory') {
-        serveMemory(socket, memory);
+        serveMemory(socket, memory, sellers);
         return;
       }
       if (active) {
@@ -489,7 +606,7 @@ export function createVendrixServer({ recordingsDir = DEFAULT_DIRECTORY, extensi
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const {
     VENDRIX_EXTENSION_ID, VENDRIX_RECORDINGS_DIR, VENDRIX_SELLER_NAME, DEEPGRAM_API_KEY,
-    ATTENDEE_API_KEY, ATTENDEE_BASE_URL, ATTENDEE_BOT_NAME,
+    ATTENDEE_API_KEY, ATTENDEE_BASE_URL, ATTENDEE_BOT_NAME, VENDRIX_RAG_URL,
   } = process.env;
   try {
     const model = createTextModel();
@@ -497,12 +614,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       recordingsDir: VENDRIX_RECORDINGS_DIR,
       extensionId: VENDRIX_EXTENSION_ID,
       sellerName: VENDRIX_SELLER_NAME,
+      ragUrl: VENDRIX_RAG_URL,
       createTranscriber: DEEPGRAM_API_KEY ? (callbacks) => openDeepgramTrack({ ...callbacks, key: DEEPGRAM_API_KEY }) : undefined,
       model,
       attendee: { key: ATTENDEE_API_KEY, baseUrl: ATTENDEE_BASE_URL, botName: ATTENDEE_BOT_NAME },
     });
     const port = await server.listen();
     console.log(`Vendrix em ws://127.0.0.1:${port}/v1/stream`);
+    console.log(`Portal em http://127.0.0.1:${port}/portal/`);
     console.log(DEEPGRAM_API_KEY ? 'Modo de transcrição ao vivo ativado.' : 'Modo local: gravação de áudio e vídeo ativada.');
     if (ATTENDEE_API_KEY) console.log('Captura por bot Attendee ativada.');
     if (model) console.log(`IA para copiloto e resumo: ${model.label}.`);

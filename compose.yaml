@@ -1,0 +1,31 @@
+services:
+  library-db:
+    image: pgvector/pgvector:0.8.7-pg16-bookworm
+    environment:
+      POSTGRES_DB: vendrix
+      POSTGRES_USER: vendrix
+      POSTGRES_PASSWORD: ${VENDRIX_RAG_DB_PASSWORD:-vendrix-local}
+    volumes:
+      - vendrix_library:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "vendrix", "-d", "vendrix"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  library:
+    build: ./rag
+    depends_on:
+      library-db:
+        condition: service_healthy
+    environment:
+      RAG_DATABASE_HOST: library-db
+      RAG_DATABASE_PASSWORD: ${VENDRIX_RAG_DB_PASSWORD:-vendrix-local}
+    ports:
+      - "127.0.0.1:8788:8788"
+    volumes:
+      - vendrix_models:/models
+
+volumes:
+  vendrix_library:
+  vendrix_models:

@@ -124,6 +124,18 @@ function handleServer(session, event) {
     case 'session.participantError':
       update({ participantWarning: event.message });
       break;
+    case 'session.commercial':
+      update({ commercial: event.commercial });
+      break;
+    case 'session.material':
+      update({ material: event.material });
+      break;
+    case 'session.development':
+      update({ development: event.development, developmentWarning: null });
+      break;
+    case 'session.developmentError':
+      update({ developmentWarning: event.message });
+      break;
     case 'session.finalizing':
       update({ phase: 'finishing' });
       waitForFinish(session);
@@ -158,6 +170,12 @@ function handleServer(session, event) {
         partials.set(segment.track, segment);
       }
       publish('segment', { segment });
+      if (event.revised) {
+        const quotes = (source) => source?.kind === 'transcript' && source.id === segment.id;
+        const suggestion = state.suggestion?.evidence.some(quotes) ? null : state.suggestion;
+        const sentiment = quotes(state.sentiment?.evidence) ? null : state.sentiment;
+        if (suggestion !== state.suggestion || sentiment !== state.sentiment) update({ suggestion, sentiment });
+      }
       break;
     }
     case 'session.warning':
@@ -180,7 +198,8 @@ function prepareSocket(session) {
     socket.addEventListener('open', () => {
       const message = {
         type: 'session.start', version: PROTOCOL_VERSION, consentConfirmed: true, opportunityId: session.opportunityId,
-        sessionMode: session.sessionMode,
+        sessionMode: session.sessionMode, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        sellerId: session.sellerId, meetingProfile: session.meetingProfile,
       };
       if (session.captureMode === 'attendee') Object.assign(message, { captureMode: 'attendee', meetingPath: session.path });
       socket.send(JSON.stringify(message));
@@ -261,9 +280,9 @@ function prepareVideo(session, meet) {
   return recorder;
 }
 
-async function start({ tabId, path, streamId, opportunityId, captureMode = 'browser', sessionMode }) {
+async function start({ tabId, path, streamId, opportunityId, sellerId, meetingProfile, captureMode = 'browser', sessionMode }) {
   if (current) throw new Error('Já existe uma captura ativa.');
-  const session = { tabId, path, opportunityId, captureMode, sessionMode, streams: [], contexts: [], lastMeterUpdate: 0 };
+  const session = { tabId, path, opportunityId, sellerId, meetingProfile, captureMode, sessionMode, streams: [], contexts: [], lastMeterUpdate: 0 };
   current = session;
   segments.clear();
   partials.clear();
@@ -278,6 +297,8 @@ async function start({ tabId, path, streamId, opportunityId, captureMode = 'brow
       update({
         phase: 'recording', sessionId: ready.sessionId, botState: ready.botState, transcription: ready.transcription,
         sessionMode: ready.sessionMode ?? sessionMode, participants: ready.participants,
+        commercial: ready.commercial,
+        development: ready.development, sellers: ready.sellers,
         opportunity: ready.opportunity, coachingLocal: ready.coachingLocal, coachingProvider: ready.coachingProvider,
       });
     } catch (error) {
@@ -335,6 +356,8 @@ async function start({ tabId, path, streamId, opportunityId, captureMode = 'brow
     update({
       phase: 'recording', sessionId: ready.sessionId, transcription: ready.transcription,
       sessionMode: ready.sessionMode ?? sessionMode, participants: ready.participants,
+      commercial: ready.commercial,
+      development: ready.development, sellers: ready.sellers,
       opportunity: ready.opportunity, coachingLocal: ready.coachingLocal, coachingProvider: ready.coachingProvider,
     });
   } catch (error) {
@@ -355,6 +378,14 @@ function setParticipantRole({ sessionId, speakerId, role }) {
   return {};
 }
 
+function sendDevelopmentControl(sessionId, type, fields) {
+  if (state.sessionId !== sessionId || state.phase !== 'recording' || current?.socket?.readyState !== WebSocket.OPEN || !state.development) {
+    return { error: 'A orientação só pode ser atualizada na sessão ativa.' };
+  }
+  current.socket.send(JSON.stringify({ type, ...fields }));
+  return {};
+}
+
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message.target !== 'offscreen' || sender.id !== chrome.runtime.id || sender.tab) return;
   switch (message.type) {
@@ -370,6 +401,15 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       break;
     case 'participant.role':
       respond(setParticipantRole(message));
+      break;
+    case 'participant.seller':
+      respond(sendDevelopmentControl(message.sessionId, 'session.participantSeller', { speakerId: message.speakerId, sellerId: message.sellerId }));
+      break;
+    case 'meeting.profile':
+      respond(sendDevelopmentControl(message.sessionId, 'session.meetingProfile', { profile: message.profile }));
+      break;
+    case 'development.shown':
+      respond(sendDevelopmentControl(message.sessionId, 'session.developmentShown', { id: message.id }));
       break;
     case 'tab.changed':
       if (current?.tabId === message.tabId && current.path !== message.path) stop(current, 'tab-changed');
